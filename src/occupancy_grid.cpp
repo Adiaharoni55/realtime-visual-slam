@@ -201,26 +201,34 @@ const std::array<std::uint16_t, kNumCellLabels>& OccupancyGrid::votes(Cell cell)
     return votes_[static_cast<std::size_t>(index(cell))];
 }
 
-std::optional<CellLabel> OccupancyGrid::label(Cell cell, int min_label_votes) const {
+std::optional<CellLabel> OccupancyGrid::label(Cell cell, const GridParams& params) const {
     if (logOdds(cell) < 0.1f) return std::nullopt;   // not occupied
 
     const auto& v = votes(cell);
-    // The furniture label with the most votes...
-    int best = 1;
-    for (int k = 2; k < kNumCellLabels; ++k) {
-        if (v[static_cast<std::size_t>(k)] > v[static_cast<std::size_t>(best)]) best = k;
+    // The furniture label with the most votes, and the most any other furniture label has.
+    std::size_t best = 1;
+    for (std::size_t k = 2; k < v.size(); ++k) {
+        if (v[k] > v[best]) best = k;
     }
-    // ...must have min_label_votes and a majority of all votes, "none" included: a wall seen
-    // 40 times as background and 3 times as chair stays a wall.
-    const int best_votes = v[static_cast<std::size_t>(best)];
-    const int all_votes = std::accumulate(v.begin(), v.end(), 0);
-    if (best_votes >= min_label_votes && 2 * best_votes > all_votes) {
+    int runner_up = 0;
+    for (std::size_t k = 1; k < v.size(); ++k) {
+        if (k != best) runner_up = std::max(runner_up, static_cast<int>(v[k]));
+    }
+    const long best_votes = v[best];
+    const long all_votes = std::accumulate(v.begin(), v.end(), 0L);
+
+    // Enough frames, a large enough share of all votes ("none" included, so a wall seen 40
+    // times as background and 3 times as chair stays a wall), and no tie with another class.
+    // best / all >= num / den, compared as best * den >= num * all: exact, no rounding.
+    if (best_votes >= params.min_label_votes &&
+        best_votes * params.label_share_den >= params.label_share_num * all_votes &&
+        best_votes > runner_up) {
         return static_cast<CellLabel>(best);
     }
     return CellLabel::kObstacle;
 }
 
-cv::Mat OccupancyGrid::toLabelImage(int min_label_votes) const {
+cv::Mat OccupancyGrid::toLabelImage(const GridParams& params) const {
     cv::Mat image(height_, width_, CV_8UC3);
     for (int y = 0; y < height_; ++y) {
         auto* row = image.ptr<cv::Vec3b>(height_ - 1 - y);   // flip: +y up
@@ -232,7 +240,7 @@ cv::Mat OccupancyGrid::toLabelImage(int min_label_votes) const {
             } else if (l < 0.0f) {
                 row[x] = {255, 255, 255};
             } else {
-                row[x] = labelColor(*label(c, min_label_votes));
+                row[x] = labelColor(*label(c, params));
             }
         }
     }

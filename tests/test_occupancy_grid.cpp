@@ -333,19 +333,40 @@ TEST(OccupancyGridLabels, OneBadFrameNoLabelThreeFramesLabel) {
     EXPECT_EQ(labelOf(three_frames), rtvm::CellLabel::kChair);
 }
 
-// The majority counts "none" too: a wall seen 40 times as background and 3 times as chair
-// stays an unlabeled obstacle.
-TEST(OccupancyGridLabels, BackgroundVotesCountInMajority) {
+// The share counts "none" too: a wall seen 40 times as background and 3 times as chair
+// (3 of 43 votes) stays an unlabeled obstacle.
+TEST(OccupancyGridLabels, BackgroundVotesCountInShare) {
     const rtvm::OccupancyGrid wall =
         cellSeenIn(frames(40, rtvm::voc::kBackground) + frames(3, rtvm::voc::kChair));
     EXPECT_EQ(votesFor(wall, rtvm::CellLabel::kObstacle), 40);
     EXPECT_EQ(votesFor(wall, rtvm::CellLabel::kChair), 3);
     EXPECT_EQ(labelOf(wall), rtvm::CellLabel::kObstacle);
+}
 
-    // 4 chair frames vs 3 background frames: a majority, so chair.
-    const rtvm::OccupancyGrid chair =
-        cellSeenIn(frames(3, rtvm::voc::kBackground) + frames(4, rtvm::voc::kChair));
-    EXPECT_EQ(labelOf(chair), rtvm::CellLabel::kChair);
+// The share boundary is exact (integer fraction, default 1/3): 3 chair votes of 9 is exactly
+// a third and gets the label; 3 of 10 doesn't.
+TEST(OccupancyGridLabels, ShareBoundaryIsExact) {
+    const std::uint8_t chair = rtvm::voc::kChair, bg = rtvm::voc::kBackground;
+    EXPECT_EQ(labelOf(cellSeenIn(frames(6, bg) + frames(3, chair))), rtvm::CellLabel::kChair);
+    EXPECT_EQ(labelOf(cellSeenIn(frames(7, bg) + frames(3, chair))), rtvm::CellLabel::kObstacle);
+}
+
+// The share comes from GridParams: with 1/2 (a strict majority needs more), 3 of 6 passes the
+// >= test only because it's exactly half; 3 of 7 fails.
+TEST(OccupancyGridLabels, ShareIsAParameter) {
+    rtvm::GridParams half;
+    half.label_share_num = 1;
+    half.label_share_den = 2;
+    const std::uint8_t chair = rtvm::voc::kChair, bg = rtvm::voc::kBackground;
+    const rtvm::OccupancyGrid six = cellSeenIn(frames(3, bg) + frames(3, chair));
+    const rtvm::OccupancyGrid seven = cellSeenIn(frames(4, bg) + frames(3, chair));
+    EXPECT_EQ(six.label(*six.worldToCell(1.51, 0.01), half), rtvm::CellLabel::kChair);
+    EXPECT_EQ(seven.label(*seven.worldToCell(1.51, 0.01), half), rtvm::CellLabel::kObstacle);
+    EXPECT_EQ(labelOf(seven), rtvm::CellLabel::kChair);   // default 1/3: 3 of 7 passes
+
+    rtvm::GridParams more_frames;
+    more_frames.min_label_votes = 4;
+    EXPECT_EQ(six.label(*six.worldToCell(1.51, 0.01), more_frames), rtvm::CellLabel::kObstacle);
 }
 
 // Within one frame the cell votes for the class most of its points had; ties go to "none".
@@ -357,7 +378,7 @@ TEST(OccupancyGridLabels, OneVotePerFrameForTheMostCommonClass) {
     EXPECT_EQ(votesFor(grid, rtvm::CellLabel::kObstacle), 1);   // frame 2: tie -> none
 }
 
-// 2 chair frames + 2 table frames: no class has 3 votes or a majority, so unlabeled.
+// 2 chair frames + 2 table frames: no class has 3 votes, and they tie, so unlabeled.
 TEST(OccupancyGridLabels, TiedVotesStayUnlabeled) {
     const rtvm::OccupancyGrid grid =
         cellSeenIn(frames(2, rtvm::voc::kChair) + frames(2, rtvm::voc::kDiningTable));
@@ -366,9 +387,9 @@ TEST(OccupancyGridLabels, TiedVotesStayUnlabeled) {
     EXPECT_EQ(labelOf(grid), rtvm::CellLabel::kObstacle);
 }
 
-// The two rules separately: 3 vs 3 has enough votes but no majority; 3 vs 2 wins; 2 vs 0 has
-// a majority but too few votes.
-TEST(OccupancyGridLabels, LabelNeedsThreeVotesAndAMajority) {
+// The rules separately: 3 vs 3 is a tie between two furniture classes; 3 vs 2 wins; 2 vs 0 has
+// the share but too few frames.
+TEST(OccupancyGridLabels, LabelNeedsThreeFramesAndNoTie) {
     const std::uint8_t chair = rtvm::voc::kChair, table = rtvm::voc::kDiningTable;
     EXPECT_EQ(labelOf(cellSeenIn(frames(3, chair) + frames(3, table))), rtvm::CellLabel::kObstacle);
     EXPECT_EQ(labelOf(cellSeenIn(frames(3, chair) + frames(2, table))), rtvm::CellLabel::kChair);

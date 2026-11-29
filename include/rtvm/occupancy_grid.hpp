@@ -48,8 +48,13 @@ struct GridParams {
     float l_occ = 0.85f;          // log-odds added to the cell an obstacle point hits
     float l_free = -0.4f;         // log-odds added to each cell a ray passes (weaker on purpose:
                                   // one ray grazing an edge shouldn't erase a wall)
-    int min_label_votes = 3;      // a furniture label needs votes from this many frames...
-                                  // ...and more than half of all the cell's votes
+    // Labels. Votes count frames (one per cell per frame, see integrate). A furniture label
+    // needs votes from min_label_votes frames, at least label_share_num / label_share_den of
+    // all the cell's votes ("none" included), and strictly more votes than any other furniture
+    // class. The share is an integer fraction so the comparison is exact.
+    int min_label_votes = 3;
+    int label_share_num = 1;      // 1/3, measured on fr1/room (notes/experiments.md): a strict
+    int label_share_den = 3;      // majority drops real monitors whose cells hold desk points
 };
 
 // A top-down occupancy grid in floor coordinates. Each cell holds the log-odds that it is
@@ -99,11 +104,10 @@ public:
     // The votes a cell has received (one per frame), indexed by CellLabel (kObstacle = none).
     const std::array<std::uint16_t, kNumCellLabels>& votes(Cell cell) const;
 
-    // An occupied cell's label: the furniture class with the most votes if it has at least
-    // min_label_votes and more than half of all the cell's votes ("none" included),
-    // else kObstacle.
+    // An occupied cell's label: the furniture class that passes the label rules in params
+    // (min_label_votes, label_share_num / label_share_den, no tie), else kObstacle.
     // Nothing for a cell that isn't occupied (log-odds below 0.1).
-    std::optional<CellLabel> label(Cell cell, int min_label_votes = 3) const;
+    std::optional<CellLabel> label(Cell cell, const GridParams& params = {}) const;
 
     // One pixel per cell (CV_8UC1), +y up: unknown (|l| < 0.1) is 128 gray, otherwise
     // 255 * (1 - probability): white = free, black = occupied.
@@ -111,7 +115,7 @@ public:
 
     // CV_8UC3 (BGR), +y up: free white, unknown gray, unlabeled obstacle black, furniture in
     // its labelColor. Free / unknown / occupied as in toImage, with 0.1 as the threshold.
-    cv::Mat toLabelImage(int min_label_votes = 3) const;
+    cv::Mat toLabelImage(const GridParams& params = {}) const;
 
     double resolution() const { return resolution_; }
     Eigen::Vector2d origin() const { return origin_; }

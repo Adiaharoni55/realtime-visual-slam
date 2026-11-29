@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <random>
 #include <vector>
 
@@ -7,6 +8,7 @@
 #include <Eigen/Geometry>
 
 #include "rtvm/mapping.hpp"
+#include "rtvm/random.hpp"
 
 namespace {
 
@@ -17,11 +19,15 @@ double angleDeg(const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
     return std::acos(std::clamp(a.dot(b), -1.0, 1.0)) / kDegToRad;
 }
 
-// Random point generator with a fixed seed, so every run sees the same cloud.
-// Coordinates are drawn x, then y, then z: a call like f(u(), u(), u()) would leave the order to
-// the compiler, and GCC and Clang would then build different clouds from the same seed.
+// Random point generator with a fixed seed, so every run sees the same cloud, on every platform:
+// - rtvm::uniformReal, not std::uniform_real_distribution, whose output differs between
+//   libc++, libstdc++ and MSVC for the same seed;
+// - coordinates drawn x, then y, then z: a call like f(u(), u(), u()) would leave the order to
+//   the compiler, and GCC and Clang would then build different clouds from the same seed.
 class Cloud {
 public:
+    explicit Cloud(std::uint32_t seed = 1234) : rng_(seed) {}
+
     // count points on the floor z = 0, x and y in [-2, 2], with +-noise in z.
     void addFloor(int count, double noise = 0.005) { addBox(count, -2, 2, -2, 2, -noise, noise); }
     // count points on the wall x = 2, y in [-2, 2], z in [0, 2.5], with +-noise in x.
@@ -48,8 +54,8 @@ private:
             points.emplace_back(x, y, z);
         }
     }
-    double u(double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(rng_); }
-    std::mt19937 rng_{1234};
+    double u(double lo, double hi) { return rtvm::uniformReal(rng_, lo, hi); }
+    std::mt19937 rng_;
 };
 
 const Eigen::Vector3d kUp = Eigen::Vector3d::UnitZ();
@@ -89,17 +95,26 @@ TEST(FitFloorPlane, FloorBeatsDenserDeskAbove) {
 // A noisy floor (+-4 cm, like Kinect depth at 3-4 m) under a dense desk, in a room with a big
 // wall. Only about half the floor lies within inlier_distance, under 5% of all points; the
 // whole floor slab (slab_half_thickness) counts as support, so it still qualifies.
+// A hard scene: once the desk is gone the floor is ~11% of the points, and the wall's bottom
+// tempts tilted planes. It runs over 5 cloud / RANSAC seed pairs so it checks a margin, not one
+// lucky draw. (Measured over 200 pairs, notes/experiments.md: 200 pass; 110 fail with a 2 cm
+// slab, 81 with no slab refits, 52 with 500 iterations.)
 TEST(FitFloorPlane, NoisyFloorCountsItsWholeSlab) {
-    Cloud cloud;
-    cloud.addFloor(1000, 0.04);
-    cloud.addPatch(3000, 0.75, -0.5, 0.5, -0.3, 0.3);
-    cloud.addWall(8000);
+    for (std::uint32_t s = 0; s < 5; ++s) {
+        SCOPED_TRACE(::testing::Message() << "seed pair " << s);
+        Cloud cloud(1000u + s);
+        cloud.addFloor(1000, 0.04);
+        cloud.addPatch(3000, 0.75, -0.5, 0.5, -0.3, 0.3);
+        cloud.addWall(8000);
+        rtvm::FloorParams params;
+        params.seed = s;
 
-    const auto fit = rtvm::fitFloorPlane(cloud.points, kUp);
+        const auto fit = rtvm::fitFloorPlane(cloud.points, kUp, params);
 
-    ASSERT_TRUE(fit.has_value());
-    EXPECT_LT(angleDeg(fit->plane.n, kUp), 2.0);   // noisier floor: looser angle
-    EXPECT_NEAR(fit->plane.d, 0.0, 0.01);
+        ASSERT_TRUE(fit.has_value());
+        EXPECT_LT(angleDeg(fit->plane.n, kUp), 2.0);   // noisy floor: looser angle...
+        EXPECT_NEAR(fit->plane.d, 0.0, 0.02);          // ...and height (noise sigma ~2.3 cm)
+    }
 }
 
 // A small patch below the floor (noise, a step down) is lower, but too small to be the floor.
