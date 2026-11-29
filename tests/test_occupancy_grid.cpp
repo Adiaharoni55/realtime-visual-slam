@@ -402,3 +402,96 @@ TEST(OccupancyGridLabels, ClassesMustMatchPoints) {
     const std::vector<std::uint8_t> no_classes;
     EXPECT_THROW(grid.integrate({0.1, 0.1, 1.0}, one_point, no_classes), std::invalid_argument);
 }
+
+// ---- Max height layer ----
+
+namespace {
+
+rtvm::OccupancyGrid emptyRoom() { return {0.05, Eigen::Vector2d(-1.0, -1.0), 60, 40}; }
+const Eigen::Vector3d kCam{0.0, 0.0, 1.0};
+
+}  // namespace
+
+// Two frames with points at 0.4 m and 0.75 m in the same cell: the cell's max is 0.75.
+TEST(OccupancyGridHeight, KeepsTheHighestPoint) {
+    rtvm::OccupancyGrid grid = emptyRoom();
+    grid.integrate(kCam, {{1.51, 0.01, 0.40}});
+    grid.integrate(kCam, {{1.52, 0.02, 0.75}});
+    grid.integrate(kCam, {{1.53, 0.03, 0.60}});   // lower again: no change
+
+    const auto h = grid.maxHeight(*grid.worldToCell(1.51, 0.01));
+    ASSERT_TRUE(h.has_value());
+    EXPECT_FLOAT_EQ(*h, 0.75f);
+}
+
+// No obstacle point landed: no value. That includes cells rays only passed through and cells
+// that only saw the floor.
+TEST(OccupancyGridHeight, NoValueWithoutObstaclePoints) {
+    rtvm::OccupancyGrid grid = emptyRoom();
+    grid.integrate(kCam, {{1.51, 0.01, 0.5}, {0.51, 0.51, 0.01}});   // obstacle + floor point
+
+    EXPECT_FALSE(grid.maxHeight(*grid.worldToCell(0.76, 0.0)).has_value());    // on the ray
+    EXPECT_FALSE(grid.maxHeight(*grid.worldToCell(0.51, 0.51)).has_value());   // floor point
+    EXPECT_FALSE(grid.maxHeight(*grid.worldToCell(-0.9, -0.9)).has_value());   // never seen
+    EXPECT_TRUE(grid.maxHeight(*grid.worldToCell(1.51, 0.01)).has_value());
+}
+
+// Person points don't change the height layer.
+TEST(OccupancyGridHeight, PersonPointsDontCount) {
+    rtvm::OccupancyGrid grid = emptyRoom();
+    grid.integrate(kCam, {{1.51, 0.01, 0.75}}, std::vector<std::uint8_t>{rtvm::voc::kChair});
+    grid.integrate(kCam, {{1.51, 0.01, 1.70}, {0.51, 0.51, 1.2}},
+                   std::vector<std::uint8_t>{rtvm::voc::kPerson, rtvm::voc::kPerson});
+
+    EXPECT_FLOAT_EQ(*grid.maxHeight(*grid.worldToCell(1.51, 0.01)), 0.75f);
+    EXPECT_FALSE(grid.maxHeight(*grid.worldToCell(0.51, 0.51)).has_value());
+}
+
+// The height band reaches above h_max (true wall height), but those points still don't touch
+// occupancy; points above height_max are ignored entirely.
+TEST(OccupancyGridHeight, OwnBandAboveObstacleBand) {
+    rtvm::OccupancyGrid grid = emptyRoom();
+    grid.integrate(kCam, {{1.51, 0.01, 2.40}, {0.51, 0.51, 3.20}});   // h_max 1.8, height_max 3
+
+    const rtvm::Cell wall_top = *grid.worldToCell(1.51, 0.01);
+    EXPECT_FLOAT_EQ(*grid.maxHeight(wall_top), 2.40f);
+    EXPECT_FLOAT_EQ(grid.logOdds(wall_top), 0.0f);                    // occupancy untouched
+    EXPECT_FLOAT_EQ(grid.logOdds(*grid.worldToCell(0.76, 0.0)), 0.0f);   // no ray either
+    EXPECT_FALSE(grid.maxHeight(*grid.worldToCell(0.51, 0.51)).has_value());   // above 3 m
+
+    rtvm::GridParams robot_view;   // height_max = h_max: the layer ends where obstacles end
+    robot_view.height_max = robot_view.h_max;
+    rtvm::OccupancyGrid capped = emptyRoom();
+    capped.integrate(kCam, {{1.51, 0.01, 2.40}}, robot_view);
+    EXPECT_FALSE(capped.maxHeight(*capped.worldToCell(1.51, 0.01)).has_value());
+}
+
+// Images: the colored one is gray where nothing is known and white where free; the raw one
+// holds millimeters, 0 = none, +y up.
+TEST(OccupancyGridHeight, Images) {
+    rtvm::OccupancyGrid grid = emptyRoom();
+    grid.integrate(kCam, {{1.51, 0.01, 0.75}});
+    const rtvm::Cell hit = *grid.worldToCell(1.51, 0.01);
+    const rtvm::Cell ray = *grid.worldToCell(0.76, 0.0);
+    const int hit_row = grid.height() - 1 - hit.y;
+
+    const cv::Mat mm = grid.toHeightMillimeters();
+    ASSERT_EQ(mm.type(), CV_16UC1);
+    EXPECT_EQ(mm.at<std::uint16_t>(hit_row, hit.x), 750);
+    EXPECT_EQ(mm.at<std::uint16_t>(0, 0), 0);
+
+    const cv::Mat color = grid.toHeightImage();
+    ASSERT_EQ(color.type(), CV_8UC3);
+    EXPECT_EQ(color.at<cv::Vec3b>(0, 0), cv::Vec3b(128, 128, 128));                // unknown
+    EXPECT_EQ(color.at<cv::Vec3b>(grid.height() - 1 - ray.y, ray.x), cv::Vec3b(255, 255, 255));
+    const cv::Vec3b c = color.at<cv::Vec3b>(hit_row, hit.x);
+    EXPECT_NE(c, cv::Vec3b(128, 128, 128));
+    EXPECT_NE(c, cv::Vec3b(255, 255, 255));
+
+    // A cell with a height but unknown occupancy (only a point above h_max) stays gray.
+    grid.integrate(kCam, {{-0.49, 0.51, 2.4}});
+    const rtvm::Cell high = *grid.worldToCell(-0.49, 0.51);
+    ASSERT_TRUE(grid.maxHeight(high).has_value());
+    EXPECT_EQ(grid.toHeightImage().at<cv::Vec3b>(grid.height() - 1 - high.y, high.x),
+              cv::Vec3b(128, 128, 128));
+}

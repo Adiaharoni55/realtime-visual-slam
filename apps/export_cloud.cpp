@@ -207,6 +207,20 @@ bool saveOccupancyGrid(const rtvm::OccupancyGrid& grid, const std::filesystem::p
         std::cerr << "Could not write " << path.string() << '\n';
         return false;
     }
+    // The height layer: a colored image to look at and the raw millimeters (16-bit PNG).
+    auto withSuffix = [&](const std::string& suffix) {
+        std::filesystem::path p = path;
+        p.replace_filename(path.stem().string() + suffix + path.extension().string());
+        return p;
+    };
+    const std::filesystem::path height_path = withSuffix("_height");
+    const std::filesystem::path height_mm_path = withSuffix("_height_mm");
+    if (!cv::imwrite(height_path.string(), grid.toHeightImage()) ||
+        !cv::imwrite(height_mm_path.string(), grid.toHeightMillimeters())) {
+        std::cerr << "Could not write " << height_path.string() << '\n';
+        return false;
+    }
+
     std::cout << std::fixed << std::setprecision(2) << "\nGrid: " << grid.width() << " x "
               << grid.height() << " cells of " << grid.resolution() * 100.0 << " cm ("
               << grid.width() * grid.resolution() << " m x " << grid.height() * grid.resolution()
@@ -214,6 +228,29 @@ bool saveOccupancyGrid(const rtvm::OccupancyGrid& grid, const std::filesystem::p
               << "Cells: " << occupied << " occupied, " << free << " free, " << unknown
               << " unknown\n"
               << "Saved " << path.string() << '\n';
+
+    // Max height of the occupied cells, in 10 cm bins: desks should pile up near 0.75 m.
+    constexpr double kBin = 0.10;
+    constexpr int kBins = 30;   // 0 - 3 m
+    std::vector<int> height_counts(kBins, 0);
+    for (int y = 0; y < grid.height(); ++y) {
+        for (int x = 0; x < grid.width(); ++x) {
+            if (grid.logOdds({x, y}) < 0.1f) continue;   // occupied cells only
+            if (const auto h = grid.maxHeight({x, y})) {
+                height_counts[std::min(kBins - 1, static_cast<int>(*h / kBin))]++;
+            }
+        }
+    }
+    const int largest = *std::max_element(height_counts.begin(), height_counts.end());
+    std::cout << "\nMax height of occupied cells (m)   cells\n";
+    for (int b = 0; b < kBins; ++b) {
+        const int bar = largest > 0 ? (height_counts[b] * 50 + largest - 1) / largest : 0;
+        std::cout << "  [" << std::setw(4) << b * kBin << ", " << std::setw(4) << (b + 1) * kBin
+                  << ")  " << std::setw(6) << height_counts[b] << ' ' << std::string(bar, '#')
+                  << '\n';
+    }
+    std::cout << "Saved " << height_path.string() << " (viridis, 0 m purple - 2.5 m yellow)\n"
+              << "Saved " << height_mm_path.string() << " (16-bit, millimeters, 0 = none)\n";
 
     if (labels) {
         std::filesystem::path label_path = path;

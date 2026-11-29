@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 
+#include <opencv2/imgproc.hpp>
+
 #include "rtvm/segmentation.hpp"   // Pascal VOC class ids
 
 namespace rtvm {
@@ -82,6 +84,7 @@ OccupancyGrid::OccupancyGrid(double resolution, Eigen::Vector2d origin, int widt
     const std::size_t cells = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
     log_odds_.assign(cells, 0.0f);
     votes_.assign(cells, {});
+    max_height_.assign(cells, std::numeric_limits<float>::quiet_NaN());
 }
 
 OccupancyGrid OccupancyGrid::covering(const std::vector<Eigen::Vector3d>& points,
@@ -166,10 +169,18 @@ void OccupancyGrid::integrate(const Eigen::Vector3d& camera,
         const double h = p.z();
         const bool obstacle = h >= params.h_min && h <= params.h_max;
         const bool on_floor = std::abs(h) < params.floor_band;
-        if (!obstacle && !on_floor) continue;
+        const bool in_height_band = h >= params.h_min && h <= params.height_max;
+        if (!obstacle && !on_floor && !in_height_band) continue;
 
         const std::optional<Cell> end = worldToCell(p.x(), p.y());
         if (!end) continue;
+
+        if (in_height_band) {   // the 2.5D layer: raw height, independent of the log-odds
+            float& top = max_height_[static_cast<std::size_t>(index(*end))];
+            const auto hf = static_cast<float>(h);
+            if (std::isnan(top) || hf > top) top = hf;
+        }
+        if (!obstacle && !on_floor) continue;   // above h_max: height layer only
 
         for (const Cell& c : traceLine(*start, *end)) mark(c, kFree);   // seen through
         mark(*end, obstacle ? kOccupied : kFree);
@@ -241,6 +252,55 @@ cv::Mat OccupancyGrid::toLabelImage(const GridParams& params) const {
                 row[x] = {255, 255, 255};
             } else {
                 row[x] = labelColor(*label(c, params));
+            }
+        }
+    }
+    return image;
+}
+
+std::optional<float> OccupancyGrid::maxHeight(Cell cell) const {
+    const float h = max_height_[static_cast<std::size_t>(index(cell))];
+    if (std::isnan(h)) return std::nullopt;
+    return h;
+}
+
+cv::Mat OccupancyGrid::toHeightImage(float max_display) const {
+    // Heights as 0-255, then one colormap call; gray and white are painted over afterwards.
+    cv::Mat scaled(height_, width_, CV_8UC1, cv::Scalar(0));
+    cv::Mat has_color(height_, width_, CV_8UC1, cv::Scalar(0));
+    cv::Mat is_free(height_, width_, CV_8UC1, cv::Scalar(0));
+    for (int y = 0; y < height_; ++y) {
+        const int row = height_ - 1 - y;   // flip: +y up
+        for (int x = 0; x < width_; ++x) {
+            const Cell c{x, y};
+            const float l = logOdds(c);
+            if (l <= -0.1f) {
+                is_free.at<unsigned char>(row, x) = 255;
+                continue;
+            }
+            if (l < 0.1f) continue;   // unknown stays gray, even with a height (seen through a door)
+            const std::optional<float> h = maxHeight(c);
+            if (!h) continue;
+            const float t = std::clamp(*h / max_display, 0.0f, 1.0f);
+            scaled.at<unsigned char>(row, x) = static_cast<unsigned char>(std::lround(255.0f * t));
+            has_color.at<unsigned char>(row, x) = 255;
+        }
+    }
+    cv::Mat image;
+    cv::applyColorMap(scaled, image, cv::COLORMAP_VIRIDIS);
+    image.setTo(cv::Scalar(128, 128, 128), has_color == 0);
+    image.setTo(cv::Scalar(255, 255, 255), is_free);
+    return image;
+}
+
+cv::Mat OccupancyGrid::toHeightMillimeters() const {
+    cv::Mat image(height_, width_, CV_16UC1, cv::Scalar(0));
+    for (int y = 0; y < height_; ++y) {
+        auto* row = image.ptr<std::uint16_t>(height_ - 1 - y);   // flip: +y up
+        for (int x = 0; x < width_; ++x) {
+            if (const std::optional<float> h = maxHeight({x, y})) {
+                const long mm = std::lround(static_cast<double>(*h) * 1000.0);
+                row[x] = static_cast<std::uint16_t>(std::clamp(mm, 1L, 65535L));   // 0 = none
             }
         }
     }

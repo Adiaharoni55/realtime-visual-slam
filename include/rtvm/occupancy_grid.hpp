@@ -48,6 +48,10 @@ struct GridParams {
     float l_occ = 0.85f;          // log-odds added to the cell an obstacle point hits
     float l_free = -0.4f;         // log-odds added to each cell a ray passes (weaker on purpose:
                                   // one ray grazing an edge shouldn't erase a wall)
+    // Height layer (2.5D): a point between h_min and height_max (not on a person) raises its
+    // cell's max height. Higher than h_max so walls show their real height; points above h_max
+    // still don't touch occupancy or votes. Only a separate layer: no occupancy decision uses it.
+    double height_max = 3.0;
     // Labels. Votes count frames (one per cell per frame, see integrate). A furniture label
     // needs votes from min_label_votes frames, at least label_share_num / label_share_den of
     // all the cell's votes ("none" included), and strictly more votes than any other furniture
@@ -90,6 +94,7 @@ public:
     // so is the whole frame if the camera is outside the grid.
     // Each cell is updated at most once per frame (l_occ or l_free), and occupied wins: rays are
     // projected to 2D, so a ray to the wall behind a desk crosses the desk's cell high above it.
+    // Points from h_min to height_max also raise their cell's max height (see maxHeight).
     void integrate(const Eigen::Vector3d& camera, const std::vector<Eigen::Vector3d>& points,
                    const GridParams& params = {});
 
@@ -109,6 +114,10 @@ public:
     // Nothing for a cell that isn't occupied (log-odds below 0.1).
     std::optional<CellLabel> label(Cell cell, const GridParams& params = {}) const;
 
+    // The highest point seen in the cell (meters above the floor, see GridParams::height_max),
+    // or nothing if no point in the height band landed in it.
+    std::optional<float> maxHeight(Cell cell) const;
+
     // One pixel per cell (CV_8UC1), +y up: unknown (|l| < 0.1) is 128 gray, otherwise
     // 255 * (1 - probability): white = free, black = occupied.
     cv::Mat toImage() const;
@@ -116,6 +125,14 @@ public:
     // CV_8UC3 (BGR), +y up: free white, unknown gray, unlabeled obstacle black, furniture in
     // its labelColor. Free / unknown / occupied as in toImage, with 0.1 as the threshold.
     cv::Mat toLabelImage(const GridParams& params = {}) const;
+
+    // CV_8UC3 (BGR), +y up: occupied cells colored by max height (viridis: 0 m dark purple ...
+    // max_display yellow); free white; unknown gray (even with a height, e.g. seen only above
+    // h_max through a door).
+    cv::Mat toHeightImage(float max_display = 2.5f) const;
+
+    // CV_16UC1, +y up: max height in millimeters, 0 = none. The raw layer, for analysis or 3D.
+    cv::Mat toHeightMillimeters() const;
 
     double resolution() const { return resolution_; }
     Eigen::Vector2d origin() const { return origin_; }
@@ -131,6 +148,7 @@ private:
     int height_;
     std::vector<float> log_odds_;   // row-major: index = y * width + x
     std::vector<std::array<std::uint16_t, kNumCellLabels>> votes_;   // same layout
+    std::vector<float> max_height_;   // same layout; NaN = nothing seen yet
 };
 
 }  // namespace rtvm
