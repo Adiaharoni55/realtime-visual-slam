@@ -1,8 +1,9 @@
 // Exports a TUM sequence as a colored 3D point cloud (PLY), to look at the room before mapping it.
 // Usage: rtvm_export_cloud <TUM folder> <camera yaml>
 //            [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]
-//            [--every N] [--step N] [--max-depth M] [--floor]
+//            [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]
 // --floor: also fit the floor plane and print a histogram of point heights above it.
+// --grid:  also fit the floor and save a top-down occupancy grid (5 cm cells) as an image.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -14,11 +15,13 @@
 #include <string>
 #include <vector>
 
+#include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 
 #include "rtvm/camera.hpp"
 #include "rtvm/mapping.hpp"
 #include "rtvm/motion.hpp"
+#include "rtvm/occupancy_grid.hpp"
 #include "rtvm/pose.hpp"
 #include "rtvm/tum_dataset.hpp"
 
@@ -76,23 +79,19 @@ std::optional<rtvm::Pose> closestPose(const std::vector<rtvm::TimedPose>& poses,
 void printUsage(const char* program) {
     std::cerr << "Usage: " << program << " <TUM folder> <camera yaml>"
               << " [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]"
-              << " [--every N] [--step N] [--max-depth M] [--floor]\n";
+              << " [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]\n";
 }
 
-// Fits the floor to the cloud and prints the plane and a histogram of heights above it.
+// Fits the floor to the points and prints the plane, or nothing if no floor is found.
 // up_hint: the average of the cameras' "up" directions in the world.
-void reportFloor(const std::vector<ColoredPoint>& cloud, const Eigen::Vector3d& up_hint) {
-    std::vector<Eigen::Vector3d> points;
-    points.reserve(cloud.size());
-    for (const ColoredPoint& p : cloud) points.push_back(p.position);
-
+std::optional<rtvm::Plane> fitAndPrintFloor(const std::vector<Eigen::Vector3d>& points,
+                                            const Eigen::Vector3d& up_hint) {
     const std::optional<rtvm::FloorFit> fit = rtvm::fitFloorPlane(points, up_hint);
     if (!fit) {
         std::cout << "\nFloor: not found\n";
-        return;
+        return std::nullopt;
     }
     const rtvm::Plane& plane = fit->plane;
-    const int inliers = fit->inliers;
     const Eigen::Vector3d hint = up_hint.normalized();
     const double angle_deg =
         std::acos(std::clamp(plane.n.dot(hint), -1.0, 1.0)) * 180.0 / EIGEN_PI;
@@ -101,10 +100,14 @@ void reportFloor(const std::vector<ColoredPoint>& cloud, const Eigen::Vector3d& 
               << "\nUp hint: (" << hint.x() << ", " << hint.y() << ", " << hint.z() << ")\n"
               << "Floor: n = (" << plane.n.x() << ", " << plane.n.y() << ", " << plane.n.z()
               << "), d = " << plane.d << '\n'
-              << "Inliers: " << inliers << " of " << points.size() << " ("
-              << std::setprecision(1) << 100.0 * inliers / points.size() << "%)\n"
+              << "Inliers: " << fit->inliers << " of " << points.size() << " ("
+              << std::setprecision(1) << 100.0 * fit->inliers / points.size() << "%)\n"
               << "Angle to hint: " << std::setprecision(2) << angle_deg << " deg\n";
+    return plane;
+}
 
+// Prints a histogram of the points' heights above the plane.
+void printHeightHistogram(const std::vector<Eigen::Vector3d>& points, const rtvm::Plane& plane) {
     // Heights in 5 cm bins from -0.5 to 2.5 m; points outside that range are counted separately.
     constexpr double kMin = -0.5, kMax = 2.5, kBin = 0.05;
     constexpr int kBins = 60;   // (kMax - kMin) / kBin
@@ -119,7 +122,7 @@ void reportFloor(const std::vector<ColoredPoint>& cloud, const Eigen::Vector3d& 
     }
     const int largest = *std::max_element(counts.begin(), counts.end());
 
-    std::cout << "\nHeight above floor (m)   points\n"
+    std::cout << std::fixed << "\nHeight above floor (m)   points\n"
               << "  below " << std::setprecision(2) << std::setw(5) << kMin << "      "
               << std::setw(7) << below << '\n';
     for (int b = 0; b < kBins; ++b) {
@@ -129,6 +132,59 @@ void reportFloor(const std::vector<ColoredPoint>& cloud, const Eigen::Vector3d& 
                   << std::setw(7) << counts[b] << ' ' << std::string(bar, '#') << '\n';
     }
     std::cout << "  above " << std::setw(5) << kMax << "      " << std::setw(7) << above << '\n';
+}
+
+// Builds the occupancy grid from all frames and saves it as an image.
+// points: all frames' points in world coordinates; frame f's are
+// [frame_starts[f], frame_starts[f + 1]).
+// cameras: each frame's camera position in world coordinates.
+bool saveOccupancyGrid(const std::vector<Eigen::Vector3d>& points,
+                       const std::vector<std::size_t>& frame_starts,
+                       const std::vector<Eigen::Vector3d>& cameras, const rtvm::Plane& plane,
+                       const std::filesystem::path& path) {
+    const Eigen::Isometry3d world_to_floor = rtvm::floorFrame(plane);
+
+    // First pass: everything in floor coordinates, to size the grid (cameras included, so
+    // every ray starts inside it).
+    std::vector<Eigen::Vector3d> floor_points;
+    floor_points.reserve(points.size());
+    for (const Eigen::Vector3d& p : points) floor_points.push_back(world_to_floor * p);
+    std::vector<Eigen::Vector3d> floor_cameras;
+    for (const Eigen::Vector3d& c : cameras) floor_cameras.push_back(world_to_floor * c);
+    std::vector<Eigen::Vector3d> all = floor_points;
+    all.insert(all.end(), floor_cameras.begin(), floor_cameras.end());
+    rtvm::OccupancyGrid grid = rtvm::OccupancyGrid::covering(all);
+
+    // Second pass: one frame at a time, rays from that frame's camera.
+    for (std::size_t f = 0; f < cameras.size(); ++f) {
+        const auto begin = floor_points.begin() + static_cast<std::ptrdiff_t>(frame_starts[f]);
+        const auto end = floor_points.begin() + static_cast<std::ptrdiff_t>(frame_starts[f + 1]);
+        grid.integrate(floor_cameras[f], std::vector<Eigen::Vector3d>(begin, end));
+    }
+
+    int occupied = 0, free = 0, unknown = 0;
+    for (int y = 0; y < grid.height(); ++y) {
+        for (int x = 0; x < grid.width(); ++x) {
+            const float l = grid.logOdds({x, y});
+            if (std::abs(l) < 0.1f) ++unknown;
+            else if (l > 0.0f) ++occupied;
+            else ++free;
+        }
+    }
+
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    if (!cv::imwrite(path.string(), grid.toImage())) {
+        std::cerr << "Could not write " << path.string() << '\n';
+        return false;
+    }
+    std::cout << std::fixed << std::setprecision(2) << "\nGrid: " << grid.width() << " x "
+              << grid.height() << " cells of " << grid.resolution() * 100.0 << " cm ("
+              << grid.width() * grid.resolution() << " m x " << grid.height() * grid.resolution()
+              << " m)\n"
+              << "Cells: " << occupied << " occupied, " << free << " free, " << unknown
+              << " unknown\n"
+              << "Saved " << path.string() << '\n';
+    return true;
 }
 
 }  // namespace
@@ -142,11 +198,12 @@ int main(int argc, char** argv) {
     int step = 8;              // use every N-th pixel in both directions
     double max_depth = 4.0;    // meters; Kinect depth gets noisy beyond this
     bool floor = false;        // also fit the floor and print a height histogram
+    std::filesystem::path grid_path;   // empty = no occupancy grid
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool takes_value =
             arg == "--poses" || arg == "--depth-dir" || arg == "--out" || arg == "--every" ||
-            arg == "--step" || arg == "--max-depth";
+            arg == "--step" || arg == "--max-depth" || arg == "--grid";
         if (takes_value && i + 1 >= argc) {   // option without its value
             printUsage(argv[0]);
             return 1;
@@ -158,6 +215,7 @@ int main(int argc, char** argv) {
         else if (arg == "--step") step = std::stoi(argv[++i]);
         else if (arg == "--max-depth") max_depth = std::stod(argv[++i]);
         else if (arg == "--floor") floor = true;
+        else if (arg == "--grid") grid_path = argv[++i];
         else positional.push_back(arg);
     }
     if (positional.size() != 2 || every < 1 || step < 1 || max_depth <= 0.0) {
@@ -187,6 +245,8 @@ int main(int argc, char** argv) {
     std::vector<SamplePixel> samples;   // built from the first image (all have the same size)
     std::vector<ColoredPoint> points;
     Eigen::Vector3d up_sum = Eigen::Vector3d::Zero();   // sum of the cameras' up in the world
+    std::vector<Eigen::Vector3d> cameras;       // each used frame's camera position (world)
+    std::vector<std::size_t> frame_starts{0};   // frame f's points: [frame_starts[f], [f + 1])
     int used_frames = 0;
     int missing_depth = 0;   // frames with a pose but no readable 16-bit depth image
     for (std::size_t i = 0; i < frames.size(); i += static_cast<std::size_t>(every)) {
@@ -223,6 +283,8 @@ int main(int argc, char** argv) {
             points.push_back({*pose * in_camera, color.at<cv::Vec3b>(s.v, s.u)});
         }
         up_sum += pose->rotation() * Eigen::Vector3d(0.0, -1.0, 0.0);   // camera y points down
+        cameras.push_back(pose->translation());
+        frame_starts.push_back(points.size());
         ++used_frames;
     }
 
@@ -258,6 +320,18 @@ int main(int argc, char** argv) {
     std::cout << "Frames used: " << used_frames << ", points: " << points.size() << '\n'
               << "Saved " << out_path.string() << '\n';
 
-    if (floor) reportFloor(points, up_sum / used_frames);
+    if (floor || !grid_path.empty()) {
+        std::vector<Eigen::Vector3d> positions;
+        positions.reserve(points.size());
+        for (const ColoredPoint& p : points) positions.push_back(p.position);
+
+        const std::optional<rtvm::Plane> plane = fitAndPrintFloor(positions, up_sum / used_frames);
+        if (!plane) return 1;
+        if (floor) printHeightHistogram(positions, *plane);
+        if (!grid_path.empty() &&
+            !saveOccupancyGrid(positions, frame_starts, cameras, *plane, grid_path)) {
+            return 1;
+        }
+    }
     return 0;
 }

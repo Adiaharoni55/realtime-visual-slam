@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <Eigen/Core>
+#include <Eigen/Geometry>
 
 namespace rtvm {
 
@@ -51,5 +52,11 @@ struct FloorFit {
 std::optional<FloorFit> fitFloorPlane(const std::vector<Eigen::Vector3d>& points,
                                       const Eigen::Vector3d& up_hint,
                                       const FloorParams& params = {});
+
+// World -> floor coordinates: z is the height above the plane (plane.height(p)), x and y lie in
+// the plane. x is the world x-axis projected onto the plane (the world y-axis if x is nearly
+// perpendicular to it), y = z cross x, origin = the point of the plane closest to the world origin.
+// A rigid transform: it keeps distances. plane.n must be unit length.
+Eigen::Isometry3d floorFrame(const Plane& plane);
 
 }  // namespace rtvm

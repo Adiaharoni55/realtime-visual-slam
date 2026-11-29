@@ -16,6 +16,7 @@ add_executable(rtvm_tests
     test_segmentation.cpp
     test_visual_odometry.cpp
     test_mapping.cpp
+    test_occupancy_grid.cpp
 )
 
 # Tests use our library + GoogleTest (gtest_main provides main())

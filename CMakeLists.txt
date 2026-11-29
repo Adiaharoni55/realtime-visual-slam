@@ -116,6 +116,7 @@ add_library(rtvm_core
     src/bundle_adjustment.cpp
     src/segmentation.cpp
     src/mapping.cpp
+    src/occupancy_grid.cpp
 )
 
 # find the version

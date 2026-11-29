@@ -160,3 +160,74 @@ TEST(FitFloorPlane, TooFewPointsReturnsNothing) {
     const std::vector<Eigen::Vector3d> two{{0, 0, 0}, {1, 0, 0}};
     EXPECT_FALSE(rtvm::fitFloorPlane(two, kUp).has_value());
 }
+
+// ---- floorFrame ----
+
+namespace {
+
+// A tilted plane 0.7 m from the origin, like a floor seen in a world frame that isn't level.
+rtvm::Plane tiltedPlane() {
+    const Eigen::Vector3d n = Eigen::Vector3d(0.1, -0.2, 1.0).normalized();
+    return rtvm::Plane{n, -0.7};
+}
+
+// Two unit vectors that, with n, form an orthonormal basis (to build points on a plane).
+void planeAxes(const Eigen::Vector3d& n, Eigen::Vector3d& t1, Eigen::Vector3d& t2) {
+    t1 = n.unitOrthogonal();
+    t2 = n.cross(t1);
+}
+
+}  // namespace
+
+// Points on the plane have height 0 in the floor frame, wherever they are on it.
+TEST(FloorFrame, PointsOnPlaneHaveZeroHeight) {
+    const rtvm::Plane plane = tiltedPlane();
+    const Eigen::Isometry3d T = rtvm::floorFrame(plane);
+    Eigen::Vector3d t1, t2;
+    planeAxes(plane.n, t1, t2);
+    const Eigen::Vector3d on_plane = -plane.d * plane.n;
+
+    for (double a : {-3.0, -0.5, 0.0, 1.2, 4.0}) {
+        for (double b : {-2.0, 0.0, 0.7, 3.5}) {
+            EXPECT_NEAR((T * (on_plane + a * t1 + b * t2)).z(), 0.0, 1e-12);
+        }
+    }
+}
+
+// Any point's floor z is its height above the plane.
+TEST(FloorFrame, ZIsHeightAbovePlane) {
+    const rtvm::Plane plane = tiltedPlane();
+    const Eigen::Isometry3d T = rtvm::floorFrame(plane);
+
+    for (const Eigen::Vector3d& p : {Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(1, 2, 3),
+                                     Eigen::Vector3d(-2, 0.5, -1), Eigen::Vector3d(5, -4, 0.7)}) {
+        EXPECT_NEAR((T * p).z(), plane.height(p), 1e-12);
+    }
+}
+
+// A rotation plus a translation: distances between points don't change.
+TEST(FloorFrame, KeepsDistances) {
+    const Eigen::Isometry3d T = rtvm::floorFrame(tiltedPlane());
+    const Eigen::Matrix3d R = T.linear();
+    EXPECT_TRUE((R * R.transpose()).isApprox(Eigen::Matrix3d::Identity(), 1e-12));
+    EXPECT_NEAR(R.determinant(), 1.0, 1e-12);   // a rotation, not a mirror
+
+    const Eigen::Vector3d a(1, 2, 3), b(-2, 0.5, 4);
+    EXPECT_NEAR((T * a - T * b).norm(), (a - b).norm(), 1e-12);
+}
+
+// A level floor at height 0.06 (like TUM's): only a shift down, no rotation.
+TEST(FloorFrame, LevelFloorIsAShift) {
+    const Eigen::Isometry3d T = rtvm::floorFrame(rtvm::Plane{Eigen::Vector3d::UnitZ(), -0.06});
+    EXPECT_TRUE(T.linear().isApprox(Eigen::Matrix3d::Identity(), 1e-12));
+    EXPECT_TRUE((T * Eigen::Vector3d(1, 2, 0.06)).isApprox(Eigen::Vector3d(1, 2, 0), 1e-12));
+}
+
+// A plane whose normal is the world x-axis can't use x as its in-plane x; it must still work.
+TEST(FloorFrame, NormalAlongWorldX) {
+    const Eigen::Isometry3d T = rtvm::floorFrame(rtvm::Plane{Eigen::Vector3d::UnitX(), -1.0});
+    const Eigen::Matrix3d R = T.linear();
+    EXPECT_TRUE(R.allFinite());
+    EXPECT_NEAR(R.determinant(), 1.0, 1e-12);
+    EXPECT_NEAR((T * Eigen::Vector3d(1.0, 3.0, -2.0)).z(), 0.0, 1e-12);
+}
