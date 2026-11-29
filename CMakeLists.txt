@@ -118,6 +118,7 @@ add_library(rtvm_core
     src/mapping.cpp
     src/occupancy_grid.cpp
     src/walls.cpp
+    src/planning.cpp
 )
 
 # find the version

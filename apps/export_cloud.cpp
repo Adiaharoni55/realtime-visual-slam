@@ -3,6 +3,7 @@
 //            [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]
 //            [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]
 //            [--segment <model.onnx>] [--label-examples <folder>] [--compare-poses <file>]
+//            [--path x0 y0 x1 y1] [--robot-radius r]
 // --floor: also fit the floor plane and print a histogram of point heights above it.
 // --grid:  also fit the floor and save a top-down occupancy grid (5 cm cells) as an image.
 // --segment: run the segmentation model on every used frame. With --grid, people are left out
@@ -12,6 +13,9 @@
 // --compare-poses: with --grid, also build the map from these poses (e.g. SLAM) on the same
 //          grid and floor as the reference map (--poses, or ground truth), and compare them:
 //          <grid>_compare*.png, <grid>_diff.png and IoU numbers.
+// --path:  with --grid, plan a path (A*) from (x0, y0) to (x1, y1), floor coordinates in
+//          meters, for a round robot of --robot-radius meters (default 0.2); without --path,
+//          from the first camera position to the free cell farthest from it. <grid>_path.png.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -35,6 +39,7 @@
 #include "rtvm/camera.hpp"
 #include "rtvm/mapping.hpp"
 #include "rtvm/motion.hpp"
+#include "rtvm/planning.hpp"
 #include "rtvm/occupancy_grid.hpp"
 #include "rtvm/pose.hpp"
 #include "rtvm/segmentation.hpp"
@@ -106,7 +111,7 @@ void printUsage(const char* program) {
               << " [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]"
               << " [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]"
               << " [--segment <model.onnx>] [--label-examples <folder>]"
-              << " [--compare-poses <file>]\n";
+              << " [--compare-poses <file>] [--path x0 y0 x1 y1] [--robot-radius r]\n";
 }
 
 // Fits the floor to the points and prints the plane, or nothing if no floor is found.
@@ -410,6 +415,130 @@ std::vector<rtvm::WallSegment> saveWalls(const rtvm::OccupancyGrid& grid,
     return walls;
 }
 
+// Plans a path for a round robot of radius meters and saves it over the label map as
+// <path stem>_path.png: the inflated zone (free, but too close to an obstacle for the robot's
+// body) light orange, the path green, start and goal circles. start / goal are floor
+// coordinates in meters; without a goal, the free cell farthest from start (by path).
+// Also finds the widest robot that could get from start to goal (the bottleneck of the widest
+// route) and what narrows it there, prints it and marks it on the image.
+void savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path& path, bool labels,
+              double radius, const Eigen::Vector2d& start, std::optional<Eigen::Vector2d> goal) {
+    const cv::Mat blocked = rtvm::blockedCells(grid);
+    const cv::Mat inflated = rtvm::inflate(blocked, radius / grid.resolution());
+    const double res = grid.resolution();
+    std::cout << std::fixed << std::setprecision(2) << "\nPath for a robot of radius " << radius
+              << " m (unknown cells count as blocked):\n";
+    // Explicit return type: with auto, the lambda would return an unevaluated Eigen expression
+    // that refers to grid.origin()'s temporary, which is gone by the time it's evaluated.
+    auto center = [&](rtvm::Cell c) -> Eigen::Vector2d {
+        return grid.origin() + res * Eigen::Vector2d(c.x + 0.5, c.y + 0.5);
+    };
+
+    // Snap a point onto the nearest open cell of mask (within 0.5 m).
+    const int snap_cells = static_cast<int>(std::lround(0.5 / res));
+    auto snapTo = [&](const cv::Mat& mask, const Eigen::Vector2d& p) -> std::optional<rtvm::Cell> {
+        const auto cell = grid.worldToCell(p.x(), p.y());
+        return cell ? rtvm::nearestFree(mask, *cell, snap_cells) : std::nullopt;
+    };
+    // For the robot: cells its body fits in.
+    const auto s = snapTo(inflated, start);
+    if (!s) std::cout << "  the robot doesn't fit within 0.5 m of the start\n";
+    std::optional<rtvm::Cell> g;
+    if (goal) {
+        g = snapTo(inflated, *goal);
+        if (!g) std::cout << "  the robot doesn't fit within 0.5 m of the goal\n";
+    } else if (s) {
+        g = rtvm::farthestReachable(inflated, *s);
+        std::cout << "  goal: the free cell farthest from the start by path\n";
+    }
+    std::optional<std::vector<rtvm::Cell>> route;
+    if (s && g) {
+        const Eigen::Vector2d sp = center(*s), gp = center(*g);
+        std::cout << "  start (" << sp.x() << ", " << sp.y() << "), goal (" << gp.x() << ", "
+                  << gp.y() << "), straight line " << (gp - sp).norm() << " m\n";
+        route = rtvm::planPath(inflated, *s, *g);
+        if (route) {
+            std::cout << "  path: " << route->size() << " cells, "
+                      << rtvm::pathLength(*route) * res << " m\n";
+        } else {
+            std::cout << "  no path: the robot doesn't fit through\n";
+        }
+    }
+
+    // The widest robot that fits: on the map without inflation, between the free cells nearest
+    // to start and goal (the robot's own start and goal may not exist).
+    const auto s0 = s ? s : snapTo(blocked, start);
+    const auto g0 = g ? g : (goal ? snapTo(blocked, *goal) : std::nullopt);
+    std::optional<rtvm::Bottleneck> neck;
+    rtvm::Cell blocker{};
+    std::string blocker_kind;
+    if (s0 && g0) neck = rtvm::widestPath(blocked, *s0, *g0);
+    if (neck) {
+        // What narrows it: the blocked cell nearest to the narrowest point.
+        const int reach = static_cast<int>(std::ceil(neck->clearance)) + 1;
+        double best = std::numeric_limits<double>::max();
+        for (int dy = -reach; dy <= reach; ++dy) {
+            for (int dx = -reach; dx <= reach; ++dx) {
+                const rtvm::Cell c{neck->where.x + dx, neck->where.y + dy};
+                if (c.x < 0 || c.y < 0 || c.x >= grid.width() || c.y >= grid.height()) continue;
+                if (blocked.at<unsigned char>(c.y, c.x) == 0) continue;
+                const double d = std::hypot(dx, dy);
+                if (d < best) {
+                    best = d;
+                    blocker = c;
+                    blocker_kind = grid.logOdds(c) >= 0.1f ? "an obstacle" : "unseen floor";
+                }
+            }
+        }
+        const Eigen::Vector2d w = center(neck->where);
+        std::cout << std::setprecision(3)
+                  << "  widest robot that fits from start to goal: radius <= "
+                  << neck->clearance * res << " m\n"
+                  << "  narrowest point (" << std::setprecision(2) << w.x() << ", " << w.y()
+                  << "): " << std::setprecision(3) << neck->clearance * res << " m from "
+                  << blocker_kind << '\n';
+    } else if (s0 && g0) {
+        std::cout << "  no route between start and goal at all, for any robot\n";
+    }
+
+    // Draw.
+    cv::Mat image = wallCanvas(grid, labels);
+    cv::Mat zone = (inflated != 0) & (blocked == 0);   // free, but blocked for the robot's body
+    cv::flip(zone, zone, 0);   // masks have row = y; images have +y up
+    cv::resize(zone, zone, image.size(), 0, 0, cv::INTER_NEAREST);
+    image.setTo(cv::Scalar(170, 215, 255), zone);
+    if (route) {
+        std::vector<cv::Point> pts;
+        for (const rtvm::Cell& c : *route) pts.push_back(wallPixel(grid, center(c)));
+        cv::polylines(image, pts, false, cv::Scalar(0, 170, 0), 3, cv::LINE_AA);
+    }
+    if (neck) {   // the widest robot at the narrowest point, and what stops a wider one
+        const cv::Point np = wallPixel(grid, center(neck->where));
+        const cv::Point bp = wallPixel(grid, center(blocker));
+        const cv::Scalar magenta(200, 0, 200);
+        const int ring = static_cast<int>(std::lround(neck->clearance * kWallScale));
+        cv::circle(image, np, ring, magenta, 2, cv::LINE_AA);
+        cv::line(image, np, bp, magenta, 2, cv::LINE_AA);
+        std::ostringstream text;
+        text << "narrowest: r <= " << std::fixed << std::setprecision(3)
+             << neck->clearance * res << " m (" << blocker_kind << ")";
+        // Centered under the ring, clear of the path's start and goal markers.
+        int baseline = 0;
+        const cv::Size ts =
+            cv::getTextSize(text.str(), cv::FONT_HERSHEY_SIMPLEX, 0.5, 4, &baseline);
+        const cv::Point tp = np + cv::Point(-ts.width / 2, ring + 8 + ts.height);
+        cv::putText(image, text.str(), tp, cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255),
+                    4, cv::LINE_AA);
+        cv::putText(image, text.str(), tp, cv::FONT_HERSHEY_SIMPLEX, 0.5, magenta, 1, cv::LINE_AA);
+    }
+    if (s) cv::circle(image, wallPixel(grid, center(*s)), 7, cv::Scalar(255, 120, 0), cv::FILLED);
+    if (g) cv::circle(image, wallPixel(grid, center(*g)), 7, cv::Scalar(0, 0, 230), cv::FILLED);
+    const std::filesystem::path out = withSuffix(path, "_path");
+    cv::imwrite(out.string(), image);
+    std::cout << "Saved " << out.string() << " (green path, blue start, red goal, light orange: too"
+              << " close for the robot, magenta ring: the widest robot at the narrowest point)\n";
+}
+
 // Prints how the compared map's walls match the reference walls, both ways.
 void reportWallMatches(const std::vector<rtvm::WallSegment>& reference,
                        const std::vector<rtvm::WallSegment>& other) {
@@ -672,12 +801,25 @@ int main(int argc, char** argv) {
     std::string model_path;            // empty = no segmentation
     std::filesystem::path examples_dir;   // empty = no label examples
     std::string compare_path;             // empty = no second map
+    std::optional<Eigen::Vector4d> path_ends;   // x0 y0 x1 y1 from --path
+    double robot_radius = 0.2;            // meters (a robot vacuum)
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool takes_value =
             arg == "--poses" || arg == "--depth-dir" || arg == "--out" || arg == "--every" ||
             arg == "--step" || arg == "--max-depth" || arg == "--grid" || arg == "--segment" ||
-            arg == "--label-examples" || arg == "--compare-poses";
+            arg == "--label-examples" || arg == "--compare-poses" ||
+            arg == "--robot-radius";
+        if (arg == "--path") {   // four values
+            if (i + 4 >= argc) {
+                printUsage(argv[0]);
+                return 1;
+            }
+            path_ends = Eigen::Vector4d(std::stod(argv[i + 1]), std::stod(argv[i + 2]),
+                                        std::stod(argv[i + 3]), std::stod(argv[i + 4]));
+            i += 4;
+            continue;
+        }
         if (takes_value && i + 1 >= argc) {   // option without its value
             printUsage(argv[0]);
             return 1;
@@ -693,11 +835,12 @@ int main(int argc, char** argv) {
         else if (arg == "--segment") model_path = argv[++i];
         else if (arg == "--label-examples") examples_dir = argv[++i];
         else if (arg == "--compare-poses") compare_path = argv[++i];
+        else if (arg == "--robot-radius") robot_radius = std::stod(argv[++i]);
         else positional.push_back(arg);
     }
     if (positional.size() != 2 || every < 1 || step < 1 || max_depth <= 0.0 ||
         (!examples_dir.empty() && (grid_path.empty() || model_path.empty())) ||
-        (!compare_path.empty() && grid_path.empty())) {
+        (!compare_path.empty() && grid_path.empty()) || robot_radius < 0.0) {
         printUsage(argv[0]);
         return 1;
     }
@@ -887,6 +1030,13 @@ int main(int argc, char** argv) {
                 if (!built) return 1;
             }
             const rtvm::OccupancyGrid& grid = *built;
+            const Eigen::Vector3d first_camera = world_to_floor * cameras.front();
+            const Eigen::Vector2d start =
+                path_ends ? Eigen::Vector2d(path_ends->x(), path_ends->y())
+                          : Eigen::Vector2d(first_camera.x(), first_camera.y());
+            std::optional<Eigen::Vector2d> goal;
+            if (path_ends) goal = Eigen::Vector2d(path_ends->z(), path_ends->w());
+            savePath(grid, grid_path, segmenter != nullptr, robot_radius, start, goal);
             if (!examples_dir.empty()) {
                 saveLabelExamples(grid, world_to_floor, points, frame_starts, cameras,
                                   frame_infos, examples_dir);
