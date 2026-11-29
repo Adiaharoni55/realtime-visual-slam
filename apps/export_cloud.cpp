@@ -2,13 +2,16 @@
 // Usage: rtvm_export_cloud <TUM folder> <camera yaml>
 //            [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]
 //            [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]
-//            [--segment <model.onnx>] [--label-examples <folder>]
+//            [--segment <model.onnx>] [--label-examples <folder>] [--compare-poses <file>]
 // --floor: also fit the floor plane and print a histogram of point heights above it.
 // --grid:  also fit the floor and save a top-down occupancy grid (5 cm cells) as an image.
 // --segment: run the segmentation model on every used frame. With --grid, people are left out
 //          of the map and furniture labels are drawn into <grid>_labels.png.
 // --label-examples: with --grid and --segment, save for each label the camera frames that voted
 //          for it most, next to the label map, to check the labels by eye.
+// --compare-poses: with --grid, also build the map from these poses (e.g. SLAM) on the same
+//          grid and floor as the reference map (--poses, or ground truth), and compare them:
+//          <grid>_compare*.png, <grid>_diff.png and IoU numbers.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -101,7 +104,8 @@ void printUsage(const char* program) {
     std::cerr << "Usage: " << program << " <TUM folder> <camera yaml>"
               << " [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]"
               << " [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]"
-              << " [--segment <model.onnx>] [--label-examples <folder>]\n";
+              << " [--segment <model.onnx>] [--label-examples <folder>]"
+              << " [--compare-poses <file>]\n";
 }
 
 // Fits the floor to the points and prints the plane, or nothing if no floor is found.
@@ -156,37 +160,58 @@ void printHeightHistogram(const std::vector<Eigen::Vector3d>& points, const rtvm
     std::cout << "  above " << std::setw(5) << kMax << "      " << std::setw(7) << above << '\n';
 }
 
-// Builds the occupancy grid from all frames, in the floor frame (world_to_floor).
-// points: all frames' points in world coordinates; frame f's are
+std::vector<Eigen::Vector3d> transformAll(const std::vector<Eigen::Vector3d>& points,
+                                          const Eigen::Isometry3d& transform) {
+    std::vector<Eigen::Vector3d> out;
+    out.reserve(points.size());
+    for (const Eigen::Vector3d& p : points) out.push_back(transform * p);
+    return out;
+}
+
+// Adds every frame to the grid, one frame at a time, rays from that frame's camera.
+// floor_points: all frames' points in floor coordinates; frame f's are
 // [frame_starts[f], frame_starts[f + 1]). classes: each point's VOC class.
-// cameras: each frame's camera position in world coordinates.
+void integrateFrames(rtvm::OccupancyGrid& grid, const std::vector<Eigen::Vector3d>& floor_points,
+                     const std::vector<std::uint8_t>& classes,
+                     const std::vector<std::size_t>& frame_starts,
+                     const std::vector<Eigen::Vector3d>& floor_cameras) {
+    for (std::size_t f = 0; f < floor_cameras.size(); ++f) {
+        const auto first = static_cast<std::ptrdiff_t>(frame_starts[f]);
+        const auto last = static_cast<std::ptrdiff_t>(frame_starts[f + 1]);
+        grid.integrate(floor_cameras[f],
+                       std::vector<Eigen::Vector3d>(floor_points.begin() + first,
+                                                    floor_points.begin() + last),
+                       std::vector<std::uint8_t>(classes.begin() + first, classes.begin() + last));
+    }
+}
+
+// Builds the occupancy grid from all frames, in the floor frame (world_to_floor). The grid
+// covers all points and cameras (so every ray starts inside it). points and cameras are in
+// world coordinates.
 rtvm::OccupancyGrid buildOccupancyGrid(const std::vector<Eigen::Vector3d>& points,
                                        const std::vector<std::uint8_t>& classes,
                                        const std::vector<std::size_t>& frame_starts,
                                        const std::vector<Eigen::Vector3d>& cameras,
                                        const Eigen::Isometry3d& world_to_floor) {
-    // First pass: everything in floor coordinates, to size the grid (cameras included, so
-    // every ray starts inside it).
-    std::vector<Eigen::Vector3d> floor_points;
-    floor_points.reserve(points.size());
-    for (const Eigen::Vector3d& p : points) floor_points.push_back(world_to_floor * p);
-    std::vector<Eigen::Vector3d> floor_cameras;
-    for (const Eigen::Vector3d& c : cameras) floor_cameras.push_back(world_to_floor * c);
+    const std::vector<Eigen::Vector3d> floor_points = transformAll(points, world_to_floor);
+    const std::vector<Eigen::Vector3d> floor_cameras = transformAll(cameras, world_to_floor);
     std::vector<Eigen::Vector3d> all = floor_points;
     all.insert(all.end(), floor_cameras.begin(), floor_cameras.end());
     rtvm::OccupancyGrid grid = rtvm::OccupancyGrid::covering(all);
-
-    // Second pass: one frame at a time, rays from that frame's camera.
-    for (std::size_t f = 0; f < cameras.size(); ++f) {
-        const auto begin = floor_points.begin() + static_cast<std::ptrdiff_t>(frame_starts[f]);
-        const auto end = floor_points.begin() + static_cast<std::ptrdiff_t>(frame_starts[f + 1]);
-        const auto class_begin = classes.begin() + static_cast<std::ptrdiff_t>(frame_starts[f]);
-        const auto class_end = classes.begin() + static_cast<std::ptrdiff_t>(frame_starts[f + 1]);
-        grid.integrate(floor_cameras[f], std::vector<Eigen::Vector3d>(begin, end),
-                       std::vector<std::uint8_t>(class_begin, class_end));
-    }
+    integrateFrames(grid, floor_points, classes, frame_starts, floor_cameras);
     return grid;
 }
+
+// Builds the reference map and a second map from other poses of the same frames and pixels,
+// on one grid: the reference's floor frame for both (a tilt in the other poses shows up as a
+// difference instead of being fitted away) and bounds covering both. Saves the second map's
+// images (<grid>_compare*.png) and the difference image (<grid>_diff.png), and prints the
+// comparison. Returns the reference grid, or nothing if an image could not be written.
+std::optional<rtvm::OccupancyGrid> compareMaps(
+    const std::vector<Eigen::Vector3d>& points, const std::vector<Eigen::Vector3d>& other_points,
+    const std::vector<std::uint8_t>& classes, const std::vector<std::size_t>& frame_starts,
+    const std::vector<Eigen::Vector3d>& cameras, const std::vector<Eigen::Vector3d>& other_cameras,
+    const Eigen::Isometry3d& world_to_floor, const std::filesystem::path& grid_path, bool labels);
 
 // Saves the grid as an image; with labels, also the furniture label image
 // (<path stem>_labels.png) and a legend.
@@ -277,6 +302,65 @@ bool saveOccupancyGrid(const rtvm::OccupancyGrid& grid, const std::filesystem::p
         std::cout << "Saved " << label_path.string() << '\n';
     }
     return true;
+}
+
+std::optional<rtvm::OccupancyGrid> compareMaps(
+    const std::vector<Eigen::Vector3d>& points, const std::vector<Eigen::Vector3d>& other_points,
+    const std::vector<std::uint8_t>& classes, const std::vector<std::size_t>& frame_starts,
+    const std::vector<Eigen::Vector3d>& cameras, const std::vector<Eigen::Vector3d>& other_cameras,
+    const Eigen::Isometry3d& world_to_floor, const std::filesystem::path& grid_path, bool labels) {
+    const auto ref_points = transformAll(points, world_to_floor);
+    const auto ref_cameras = transformAll(cameras, world_to_floor);
+    const auto oth_points = transformAll(other_points, world_to_floor);
+    const auto oth_cameras = transformAll(other_cameras, world_to_floor);
+
+    // One grid for both: bounds over all points and cameras of both pose sets.
+    std::vector<Eigen::Vector3d> all = ref_points;
+    for (const auto* v : {&ref_cameras, &oth_points, &oth_cameras}) {
+        all.insert(all.end(), v->begin(), v->end());
+    }
+    const rtvm::OccupancyGrid empty = rtvm::OccupancyGrid::covering(all);
+    rtvm::OccupancyGrid reference = empty;
+    rtvm::OccupancyGrid other = empty;
+    integrateFrames(reference, ref_points, classes, frame_starts, ref_cameras);
+    integrateFrames(other, oth_points, classes, frame_starts, oth_cameras);
+
+    std::cout << "\n==== Reference map ====";
+    if (!saveOccupancyGrid(reference, grid_path, labels)) return std::nullopt;
+    std::filesystem::path other_path = grid_path, diff_path = grid_path;
+    other_path.replace_filename(grid_path.stem().string() + "_compare" +
+                                grid_path.extension().string());
+    diff_path.replace_filename(grid_path.stem().string() + "_diff" +
+                               grid_path.extension().string());
+    std::cout << "\n==== Compared map (same grid, same floor) ====";
+    if (!saveOccupancyGrid(other, other_path, labels)) return std::nullopt;
+    if (!cv::imwrite(diff_path.string(), rtvm::comparisonImage(reference, other))) {
+        std::cerr << "Could not write " << diff_path.string() << '\n';
+        return std::nullopt;
+    }
+
+    const rtvm::GridComparison strict = rtvm::compareGrids(reference, other, 0);
+    const rtvm::GridComparison near = rtvm::compareGrids(reference, other, 1);
+    std::cout << "\n==== Comparison: compared map vs reference ====\n"
+              << std::fixed << std::setprecision(3)
+              << "Occupied cells: reference " << strict.occupied_reference << ", compared "
+              << strict.occupied_other << ", both " << strict.occupied_both << '\n'
+              << "IoU occupied (exact cells):    " << strict.occupied_iou << '\n'
+              << "IoU free (exact cells):        " << strict.free_iou << "  (" << strict.free_both
+              << " of " << strict.free_either << ")\n"
+              << "Within 1 cell (5 cm): precision " << near.precision << ", recall "
+              << near.recall << ", IoU " << near.tolerant_iou << '\n';
+    if (labels) {
+        std::cout << "Labels: " << strict.labels_agree << " of " << strict.labeled_both
+                  << " cells labeled in both agree (" << std::setprecision(1)
+                  << 100.0 * strict.label_agreement << "%)\n";
+    }
+    std::cout << std::setprecision(3) << "Max height: median |difference| "
+              << strict.median_height_diff << " m over " << strict.height_cells
+              << " cells occupied in both\n"
+              << "Saved " << diff_path.string()
+              << " (black both, red reference only, blue compared only, white free in both)\n";
+    return reference;
 }
 
 // For each label (and for people, who are left out of the map): the frames whose points voted
@@ -428,12 +512,13 @@ int main(int argc, char** argv) {
     std::filesystem::path grid_path;   // empty = no occupancy grid
     std::string model_path;            // empty = no segmentation
     std::filesystem::path examples_dir;   // empty = no label examples
+    std::string compare_path;             // empty = no second map
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool takes_value =
             arg == "--poses" || arg == "--depth-dir" || arg == "--out" || arg == "--every" ||
             arg == "--step" || arg == "--max-depth" || arg == "--grid" || arg == "--segment" ||
-            arg == "--label-examples";
+            arg == "--label-examples" || arg == "--compare-poses";
         if (takes_value && i + 1 >= argc) {   // option without its value
             printUsage(argv[0]);
             return 1;
@@ -448,10 +533,12 @@ int main(int argc, char** argv) {
         else if (arg == "--grid") grid_path = argv[++i];
         else if (arg == "--segment") model_path = argv[++i];
         else if (arg == "--label-examples") examples_dir = argv[++i];
+        else if (arg == "--compare-poses") compare_path = argv[++i];
         else positional.push_back(arg);
     }
     if (positional.size() != 2 || every < 1 || step < 1 || max_depth <= 0.0 ||
-        (!examples_dir.empty() && (grid_path.empty() || model_path.empty()))) {
+        (!examples_dir.empty() && (grid_path.empty() || model_path.empty())) ||
+        (!compare_path.empty() && grid_path.empty())) {
         printUsage(argv[0]);
         return 1;
     }
@@ -470,6 +557,11 @@ int main(int argc, char** argv) {
     // Poses from a trajectory file (same format as groundtruth.txt), if given.
     std::vector<rtvm::TimedPose> trajectory;
     if (!poses_path.empty()) trajectory = rtvm::readTumGroundTruth(poses_path);
+    std::vector<rtvm::TimedPose> compare_trajectory;
+    if (!compare_path.empty()) {
+        compare_trajectory = rtvm::readTumGroundTruth(compare_path);
+        std::cout << "Compared poses: " << compare_path << '\n';
+    }
     std::cout << "Poses: " << (poses_path.empty() ? "ground truth" : poses_path) << '\n'
               << "Depth: " << (depth_dir.empty() ? "sequence (Kinect)" : depth_dir) << '\n'
               << "Every " << every << " frames, every " << step << " pixels, depth up to "
@@ -492,6 +584,9 @@ int main(int argc, char** argv) {
     Eigen::Vector3d up_sum = Eigen::Vector3d::Zero();   // sum of the cameras' up in the world
     std::vector<Eigen::Vector3d> cameras;       // each used frame's camera position (world)
     std::vector<std::size_t> frame_starts{0};   // frame f's points: [frame_starts[f], [f + 1])
+    std::vector<Eigen::Vector3d> compare_positions;   // the same points with the compared poses
+    std::vector<Eigen::Vector3d> compare_cameras;
+    int no_compare_pose = 0;   // frames skipped because the compared poses have none
     int used_frames = 0;
     int missing_depth = 0;   // frames with a pose but no readable 16-bit depth image
     for (std::size_t i = 0; i < frames.size(); i += static_cast<std::size_t>(every)) {
@@ -500,6 +595,15 @@ int main(int argc, char** argv) {
         const std::optional<rtvm::Pose> pose =
             poses_path.empty() ? frame.ground_truth : closestPose(trajectory, frame.timestamp);
         if (!pose) continue;   // no pose for this frame (e.g. a ground-truth gap)
+        // Comparing: use only frames both pose sets have, so the maps differ only in the poses.
+        std::optional<rtvm::Pose> compare_pose;
+        if (!compare_path.empty()) {
+            compare_pose = closestPose(compare_trajectory, frame.timestamp);
+            if (!compare_pose) {
+                ++no_compare_pose;
+                continue;
+            }
+        }
 
         // Predicted depth (--depth-dir) is named like the RGB image, since it was computed from it.
         const std::string depth_path =
@@ -546,13 +650,19 @@ int main(int argc, char** argv) {
             if (voc_class == rtvm::voc::kPerson) ++person_points;
             points.push_back({*pose * in_camera, color.at<cv::Vec3b>(s.v, s.u), voc_class,
                               static_cast<std::uint16_t>(s.u), static_cast<std::uint16_t>(s.v)});
+            if (compare_pose) compare_positions.push_back(*compare_pose * in_camera);
         }
         up_sum += pose->rotation() * Eigen::Vector3d(0.0, -1.0, 0.0);   // camera y points down
         cameras.push_back(pose->translation());
+        if (compare_pose) compare_cameras.push_back(compare_pose->translation());
         frame_starts.push_back(points.size());
         ++used_frames;
     }
 
+    if (no_compare_pose > 0) {
+        std::cerr << "Warning: " << no_compare_pose
+                  << " frames skipped: no compared pose within 20 ms\n";
+    }
     if (missing_depth > 0) {
         std::cerr << "Warning: " << missing_depth
                   << " frames skipped: depth image missing, not 16-bit, or not the RGB size\n";
@@ -605,9 +715,18 @@ int main(int argc, char** argv) {
         if (floor) printHeightHistogram(positions, *plane);
         if (!grid_path.empty()) {
             const Eigen::Isometry3d world_to_floor = rtvm::floorFrame(*plane);
-            const rtvm::OccupancyGrid grid =
-                buildOccupancyGrid(positions, classes, frame_starts, cameras, world_to_floor);
-            if (!saveOccupancyGrid(grid, grid_path, segmenter != nullptr)) return 1;
+            std::optional<rtvm::OccupancyGrid> built;
+            if (compare_path.empty()) {
+                built = buildOccupancyGrid(positions, classes, frame_starts, cameras,
+                                           world_to_floor);
+                if (!saveOccupancyGrid(*built, grid_path, segmenter != nullptr)) return 1;
+            } else {
+                built = compareMaps(positions, compare_positions, classes, frame_starts, cameras,
+                                    compare_cameras, world_to_floor, grid_path,
+                                    segmenter != nullptr);
+                if (!built) return 1;
+            }
+            const rtvm::OccupancyGrid& grid = *built;
             if (!examples_dir.empty()) {
                 saveLabelExamples(grid, world_to_floor, points, frame_starts, cameras,
                                   frame_infos, examples_dir);

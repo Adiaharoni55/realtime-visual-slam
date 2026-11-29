@@ -151,4 +151,34 @@ private:
     std::vector<float> max_height_;   // same layout; NaN = nothing seen yet
 };
 
+// How a map compares with a reference map built on the same grid (same origin, size and
+// resolution), cell by cell. Occupied: log-odds >= 0.1; free: <= -0.1; else unknown.
+struct GridComparison {
+    int occupied_both = 0;
+    int occupied_reference = 0;       // occupied in the reference (in both or not)
+    int occupied_other = 0;           // occupied in the other map
+    double occupied_iou = 0.0;        // both / either
+    int free_both = 0;
+    int free_either = 0;
+    double free_iou = 0.0;
+    // With a tolerance of tolerance_cells (any cell within that many cells, diagonals included):
+    double precision = 0.0;           // the other map's occupied cells near a reference one
+    double recall = 0.0;              // the reference's occupied cells near one in the other map
+    double tolerant_iou = 0.0;        // P*R / (P + R - P*R): equals occupied_iou at tolerance 0
+    int labeled_both = 0;             // furniture label in both maps
+    int labels_agree = 0;
+    double label_agreement = 0.0;     // labels_agree / labeled_both
+    int height_cells = 0;             // occupied in both, with a max height in both
+    double median_height_diff = 0.0;  // median |height difference| over those cells, meters
+};
+
+// Compares other with reference. Ratios with nothing to count (0 / 0) are NaN.
+// Throws std::invalid_argument if the grids differ in size, origin or resolution.
+GridComparison compareGrids(const OccupancyGrid& reference, const OccupancyGrid& other,
+                            int tolerance_cells = 1, const GridParams& params = {});
+
+// CV_8UC3 (BGR), +y up: occupied in both black, only in the reference red, only in the other
+// map blue, free in both white, anything else gray. Throws as compareGrids.
+cv::Mat comparisonImage(const OccupancyGrid& reference, const OccupancyGrid& other);
+
 }  // namespace rtvm

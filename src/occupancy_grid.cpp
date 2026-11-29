@@ -278,7 +278,7 @@ cv::Mat OccupancyGrid::toHeightImage(float max_display) const {
                 is_free.at<unsigned char>(row, x) = 255;
                 continue;
             }
-            if (l < 0.1f) continue;   // unknown stays gray, even with a height (seen through a door)
+            if (l < 0.1f) continue;   // unknown stays gray even with a height (seen via a door)
             const std::optional<float> h = maxHeight(c);
             if (!h) continue;
             const float t = std::clamp(*h / max_display, 0.0f, 1.0f);
@@ -319,6 +319,114 @@ cv::Mat OccupancyGrid::toImage() const {
             } else {
                 row[x] = static_cast<unsigned char>(std::lround(255.0 * (1.0 - probability(c))));
             }
+        }
+    }
+    return image;
+}
+
+namespace {
+
+enum class CellState { kUnknown, kFree, kOccupied };
+
+CellState stateOf(const OccupancyGrid& grid, Cell c) {
+    const float l = grid.logOdds(c);
+    if (l >= 0.1f) return CellState::kOccupied;
+    if (l <= -0.1f) return CellState::kFree;
+    return CellState::kUnknown;
+}
+
+void checkSameGrid(const OccupancyGrid& a, const OccupancyGrid& b) {
+    if (a.width() != b.width() || a.height() != b.height() ||
+        a.resolution() != b.resolution() || a.origin() != b.origin()) {
+        throw std::invalid_argument("compareGrids: the grids differ in size, origin or resolution");
+    }
+}
+
+double ratio(double num, double den) {
+    return den > 0.0 ? num / den : std::numeric_limits<double>::quiet_NaN();
+}
+
+// Whether any cell within tol cells of c (Chebyshev distance) is occupied in grid.
+bool occupiedNear(const OccupancyGrid& grid, Cell c, int tol) {
+    for (int dy = -tol; dy <= tol; ++dy) {
+        for (int dx = -tol; dx <= tol; ++dx) {
+            const Cell n{c.x + dx, c.y + dy};
+            if (n.x < 0 || n.y < 0 || n.x >= grid.width() || n.y >= grid.height()) continue;
+            if (stateOf(grid, n) == CellState::kOccupied) return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+GridComparison compareGrids(const OccupancyGrid& reference, const OccupancyGrid& other,
+                            int tolerance_cells, const GridParams& params) {
+    checkSameGrid(reference, other);
+    GridComparison r;
+    int matched_other = 0, matched_reference = 0;
+    std::vector<double> height_diffs;
+
+    for (int y = 0; y < reference.height(); ++y) {
+        for (int x = 0; x < reference.width(); ++x) {
+            const Cell c{x, y};
+            const CellState a = stateOf(reference, c);
+            const CellState b = stateOf(other, c);
+            const bool occ_a = a == CellState::kOccupied, occ_b = b == CellState::kOccupied;
+            const bool free_a = a == CellState::kFree, free_b = b == CellState::kFree;
+
+            r.occupied_reference += occ_a;
+            r.occupied_other += occ_b;
+            r.occupied_both += occ_a && occ_b;
+            r.free_both += free_a && free_b;
+            r.free_either += free_a || free_b;
+            if (occ_a && occupiedNear(other, c, tolerance_cells)) ++matched_reference;
+            if (occ_b && occupiedNear(reference, c, tolerance_cells)) ++matched_other;
+
+            if (occ_a && occ_b) {
+                const auto la = reference.label(c, params), lb = other.label(c, params);
+                if (la && lb && *la != CellLabel::kObstacle && *lb != CellLabel::kObstacle) {
+                    ++r.labeled_both;
+                    r.labels_agree += *la == *lb;
+                }
+                const auto ha = reference.maxHeight(c), hb = other.maxHeight(c);
+                if (ha && hb) height_diffs.push_back(std::abs(static_cast<double>(*ha - *hb)));
+            }
+        }
+    }
+
+    r.occupied_iou =
+        ratio(r.occupied_both, r.occupied_reference + r.occupied_other - r.occupied_both);
+    r.free_iou = ratio(r.free_both, r.free_either);
+    r.precision = ratio(matched_other, r.occupied_other);
+    r.recall = ratio(matched_reference, r.occupied_reference);
+    r.tolerant_iou =
+        ratio(r.precision * r.recall, r.precision + r.recall - r.precision * r.recall);
+    r.label_agreement = ratio(r.labels_agree, r.labeled_both);
+    r.height_cells = static_cast<int>(height_diffs.size());
+    if (!height_diffs.empty()) {
+        auto mid = height_diffs.begin() + static_cast<std::ptrdiff_t>(height_diffs.size() / 2);
+        std::nth_element(height_diffs.begin(), mid, height_diffs.end());
+        r.median_height_diff = *mid;   // upper median for an even count: fine for a summary
+    } else {
+        r.median_height_diff = std::numeric_limits<double>::quiet_NaN();
+    }
+    return r;
+}
+
+cv::Mat comparisonImage(const OccupancyGrid& reference, const OccupancyGrid& other) {
+    checkSameGrid(reference, other);
+    cv::Mat image(reference.height(), reference.width(), CV_8UC3);
+    for (int y = 0; y < reference.height(); ++y) {
+        auto* row = image.ptr<cv::Vec3b>(reference.height() - 1 - y);   // flip: +y up
+        for (int x = 0; x < reference.width(); ++x) {
+            const CellState a = stateOf(reference, {x, y});
+            const CellState b = stateOf(other, {x, y});
+            if (a == CellState::kOccupied && b == CellState::kOccupied) row[x] = {0, 0, 0};
+            else if (a == CellState::kOccupied) row[x] = {40, 40, 220};    // reference only: red
+            else if (b == CellState::kOccupied) row[x] = {220, 120, 30};   // other only: blue
+            else if (a == CellState::kFree && b == CellState::kFree) row[x] = {255, 255, 255};
+            else row[x] = {128, 128, 128};
         }
     }
     return image;

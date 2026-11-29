@@ -495,3 +495,102 @@ TEST(OccupancyGridHeight, Images) {
     EXPECT_EQ(grid.toHeightImage().at<cv::Vec3b>(grid.height() - 1 - high.y, high.x),
               cv::Vec3b(128, 128, 128));
 }
+
+// ---- Comparing two maps on the same grid ----
+
+namespace {
+
+// A small room seen from (0, 0, 1): walls at x = 2.025 and y = +-1.025 (cell centers), a desk
+// block at 0.75 m, and floor points. shift moves every point by that much in x.
+std::vector<Eigen::Vector3d> roomPoints(double shift = 0.0) {
+    std::vector<Eigen::Vector3d> pts;
+    for (int i = 0; i <= 80; ++i) {
+        const double t = -1.0 + 0.025 * i;
+        for (double z : {0.3, 0.9, 1.5}) {
+            pts.emplace_back(2.025 + shift, t, z);           // back wall
+            pts.emplace_back(t + 1.0 + shift, 1.025, z);     // side walls
+            pts.emplace_back(t + 1.0 + shift, -1.025, z);
+        }
+    }
+    for (double x = 0.8; x <= 1.2; x += 0.025) {
+        for (double y = -0.2; y <= 0.2; y += 0.025) pts.emplace_back(x + shift, y, 0.75);   // desk
+    }
+    for (double x = 0.2; x <= 1.9; x += 0.05) pts.emplace_back(x + shift, 0.6, 0.01);    // floor
+    return pts;
+}
+
+rtvm::OccupancyGrid roomGrid(double shift) {
+    rtvm::OccupancyGrid grid(0.05, Eigen::Vector2d(-0.5, -1.5), 60, 60);
+    for (int frame = 0; frame < 5; ++frame) grid.integrate(kCam, roomPoints(shift));
+    return grid;
+}
+
+}  // namespace
+
+// A map compared with itself: everything matches, and the difference image has no red or blue.
+TEST(CompareGrids, IdenticalMapsMatchExactly) {
+    const rtvm::OccupancyGrid grid = roomGrid(0.0);
+    const rtvm::GridComparison r = rtvm::compareGrids(grid, grid);
+
+    EXPECT_GT(r.occupied_both, 50);
+    EXPECT_DOUBLE_EQ(r.occupied_iou, 1.0);
+    EXPECT_DOUBLE_EQ(r.free_iou, 1.0);
+    EXPECT_DOUBLE_EQ(r.precision, 1.0);
+    EXPECT_DOUBLE_EQ(r.recall, 1.0);
+    EXPECT_DOUBLE_EQ(r.tolerant_iou, 1.0);
+    EXPECT_DOUBLE_EQ(r.median_height_diff, 0.0);
+
+    const cv::Mat diff = rtvm::comparisonImage(grid, grid);
+    for (int y = 0; y < diff.rows; ++y) {
+        for (int x = 0; x < diff.cols; ++x) {
+            const cv::Vec3b c = diff.at<cv::Vec3b>(y, x);
+            ASSERT_TRUE(c == cv::Vec3b(0, 0, 0) || c == cv::Vec3b(255, 255, 255) ||
+                        c == cv::Vec3b(128, 128, 128));
+        }
+    }
+}
+
+// Every point shifted by one cell: exact matching misses the thin walls, but within one cell
+// nearly everything matches.
+TEST(CompareGrids, OneCellShiftLowStrictHighTolerant) {
+    const rtvm::OccupancyGrid reference = roomGrid(0.0);
+    const rtvm::OccupancyGrid shifted = roomGrid(0.05);
+    const rtvm::GridComparison r = rtvm::compareGrids(reference, shifted, 1);
+
+    EXPECT_LT(r.occupied_iou, 0.6);
+    EXPECT_GT(r.precision, 0.95);
+    EXPECT_GT(r.recall, 0.95);
+    EXPECT_GT(r.tolerant_iou, 0.9);
+
+    const rtvm::GridComparison exact = rtvm::compareGrids(reference, shifted, 0);
+    EXPECT_NEAR(exact.tolerant_iou, exact.occupied_iou, 1e-12);   // tolerance 0 = strict IoU
+}
+
+// Labels and heights: one map calls the wall chair, the other table; heights differ by 0.1 m.
+TEST(CompareGrids, LabelsAndHeights) {
+    std::vector<Eigen::Vector3d> wall, lower;
+    for (int i = 0; i <= 40; ++i) {
+        wall.emplace_back(1.525, -0.5 + 0.025 * i, 0.8);
+        lower.emplace_back(1.525, -0.5 + 0.025 * i, 0.7);
+    }
+    rtvm::OccupancyGrid a(0.05, Eigen::Vector2d(-1.0, -1.0), 60, 40), b = a, c = a;
+    for (int frame = 0; frame < 5; ++frame) {
+        a.integrate(kCam, wall, std::vector<std::uint8_t>(wall.size(), rtvm::voc::kChair));
+        b.integrate(kCam, lower, std::vector<std::uint8_t>(lower.size(), rtvm::voc::kDiningTable));
+        c.integrate(kCam, wall, std::vector<std::uint8_t>(wall.size(), rtvm::voc::kChair));
+    }
+    const rtvm::GridComparison ab = rtvm::compareGrids(a, b);
+    EXPECT_GT(ab.labeled_both, 10);
+    EXPECT_EQ(ab.labels_agree, 0);
+    EXPECT_NEAR(ab.median_height_diff, 0.1, 1e-6);
+    EXPECT_DOUBLE_EQ(rtvm::compareGrids(a, c).label_agreement, 1.0);
+}
+
+TEST(CompareGrids, DifferentGridsThrow) {
+    const rtvm::OccupancyGrid a(0.05, Eigen::Vector2d::Zero(), 10, 10);
+    const rtvm::OccupancyGrid b(0.05, Eigen::Vector2d(0.05, 0.0), 10, 10);
+    const rtvm::OccupancyGrid c(0.05, Eigen::Vector2d::Zero(), 11, 10);
+    EXPECT_THROW(rtvm::compareGrids(a, b), std::invalid_argument);
+    EXPECT_THROW(rtvm::compareGrids(a, c), std::invalid_argument);
+    EXPECT_THROW(rtvm::comparisonImage(a, b), std::invalid_argument);
+}
