@@ -115,6 +115,7 @@ add_library(rtvm_core
     src/vocabulary.cpp
     src/bundle_adjustment.cpp
     src/segmentation.cpp
+    src/mapping.cpp
 )
 
 # find the version
