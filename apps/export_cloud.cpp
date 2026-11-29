@@ -39,6 +39,7 @@
 #include "rtvm/pose.hpp"
 #include "rtvm/segmentation.hpp"
 #include "rtvm/tum_dataset.hpp"
+#include "rtvm/walls.hpp"
 
 namespace {
 
@@ -304,6 +305,151 @@ bool saveOccupancyGrid(const rtvm::OccupancyGrid& grid, const std::filesystem::p
     return true;
 }
 
+std::filesystem::path withSuffix(const std::filesystem::path& path, const std::string& suffix) {
+    std::filesystem::path p = path;
+    p.replace_filename(path.stem().string() + suffix + path.extension().string());
+    return p;
+}
+
+// The map as a BGR image, kScale pixels per cell, for drawing walls on.
+constexpr int kWallScale = 4;
+cv::Mat wallCanvas(const rtvm::OccupancyGrid& grid, bool labels) {
+    cv::Mat base;
+    if (labels) {
+        base = grid.toLabelImage();
+    } else {
+        cv::cvtColor(grid.toImage(), base, cv::COLOR_GRAY2BGR);
+    }
+    cv::Mat big;
+    cv::resize(base, big, cv::Size(), kWallScale, kWallScale, cv::INTER_NEAREST);
+    return big;
+}
+
+cv::Point wallPixel(const rtvm::OccupancyGrid& grid, const Eigen::Vector2d& p) {
+    const Eigen::Vector2d c = (p - grid.origin()) / grid.resolution();   // in cells
+    return {static_cast<int>(std::lround(c.x() * kWallScale)),
+            static_cast<int>(std::lround((grid.height() - c.y()) * kWallScale))};
+}
+
+void drawWalls(cv::Mat& image, const rtvm::OccupancyGrid& grid,
+               const std::vector<rtvm::WallSegment>& walls, const cv::Scalar& fixed_color,
+               bool numbers) {
+    static const cv::Scalar kColors[] = {{230, 160, 0},  {0, 140, 255}, {200, 0, 200},
+                                         {0, 200, 0},    {255, 0, 0},   {0, 0, 230},
+                                         {150, 150, 0},  {0, 200, 200}};
+    for (std::size_t i = 0; i < walls.size(); ++i) {
+        const cv::Scalar color = fixed_color[0] >= 0 ? fixed_color : kColors[i % 8];
+        const cv::Point a = wallPixel(grid, walls[i].a), b = wallPixel(grid, walls[i].b);
+        cv::line(image, a, b, color, 3, cv::LINE_AA);
+        if (numbers) {
+            const cv::Point m = wallPixel(grid, walls[i].middle()) + cv::Point(4, -4);
+            cv::putText(image, std::to_string(i + 1), m, cv::FONT_HERSHEY_SIMPLEX, 0.5,
+                        cv::Scalar(0, 0, 0), 3, cv::LINE_AA);
+            cv::putText(image, std::to_string(i + 1), m, cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
+                        cv::LINE_AA);
+        }
+    }
+}
+
+// Finds the walls (the faces of tall occupied cells -> line segments), prints them and the
+// room size, and saves them drawn over the map as <path stem>_walls.png. Walls assume a
+// right-angled room: segments that don't snap to its axes are printed as "other structure"
+// and left out of the walls, the image, the room size and the matching.
+std::vector<rtvm::WallSegment> saveWalls(const rtvm::OccupancyGrid& grid,
+                                         const std::filesystem::path& path, bool labels) {
+    const rtvm::WallParams params;
+    const std::vector<Eigen::Vector2d> candidates =
+        rtvm::wallCandidates(grid, params.min_height, params.boundary_only);
+    const std::vector<rtvm::WallSegment> segments = rtvm::extractWalls(candidates, params);
+    const auto [walls, other] = rtvm::splitManhattan(segments);
+
+    std::cout << "\nWalls: " << walls.size() << " (+ " << other.size()
+              << " other structure) from " << candidates.size() << " face cells at least "
+              << params.min_height << " m tall\n";
+    if (!walls.empty()) {   // the axes the walls were snapped to
+        const double theta = std::fmod(walls.front().angle_deg, 90.0);
+        std::cout << std::fixed << std::setprecision(1) << "Room axes: " << theta << " and "
+                  << theta + 90.0 << " deg\n";
+    }
+    auto printList = [](const std::vector<rtvm::WallSegment>& list) {
+        std::cout << "   #  length   angle fitted -> snapped    from (x, y)        to (x, y)\n";
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            const rtvm::WallSegment& w = list[i];
+            std::cout << std::fixed << std::setw(4) << i + 1 << std::setprecision(2)
+                      << std::setw(7) << w.length() << " m " << std::setprecision(1)
+                      << std::setw(7) << w.raw_angle_deg << " -> ";
+            if (w.snapped) {
+                std::cout << std::setw(5) << w.angle_deg << " deg";
+            } else {
+                std::cout << "  not snapped";
+            }
+            std::cout << std::setprecision(2) << "   (" << std::setw(5) << w.a.x() << ", "
+                      << std::setw(5) << w.a.y() << ")  (" << std::setw(5) << w.b.x() << ", "
+                      << std::setw(5) << w.b.y() << ")\n";
+        }
+    };
+    printList(walls);
+    if (!other.empty()) {
+        std::cout << "Other structure (not at the room's angles: furniture, not walls):\n";
+        printList(other);
+    }
+    const rtvm::RoomSize size = rtvm::roomSize(walls);
+    std::cout << "Room size: ";
+    if (size.along_main) std::cout << *size.along_main << " m";
+    else std::cout << "?";
+    std::cout << " x ";
+    if (size.across) std::cout << *size.across << " m";
+    else std::cout << "?";
+    std::cout << " (between the main pairs of parallel walls)\n";
+
+    cv::Mat image = wallCanvas(grid, labels);
+    drawWalls(image, grid, walls, cv::Scalar(-1, 0, 0), true);
+    const std::filesystem::path out = withSuffix(path, "_walls");
+    cv::imwrite(out.string(), image);
+    std::cout << "Saved " << out.string() << '\n';
+    return walls;
+}
+
+// Prints how the compared map's walls match the reference walls, both ways.
+void reportWallMatches(const std::vector<rtvm::WallSegment>& reference,
+                       const std::vector<rtvm::WallSegment>& other) {
+    const std::vector<rtvm::WallMatch> matches = rtvm::matchWalls(reference, other);
+    const std::vector<rtvm::WallMatch> reverse = rtvm::matchWalls(other, reference);
+    const auto matched_reference = std::count_if(reverse.begin(), reverse.end(),
+                                                 [](const auto& m) { return m.reference >= 0; });
+    std::cout << "\nWalls, compared vs reference (nearest wall within 10 deg and 0.5 m):\n"
+              << "  compared #  -> reference #   angle diff   offset\n";
+    std::vector<double> angles, offsets;
+    for (const rtvm::WallMatch& m : matches) {
+        std::cout << "  " << std::setw(10) << m.other + 1 << "  -> ";
+        if (m.reference < 0) {
+            std::cout << "  none\n";
+            continue;
+        }
+        std::cout << std::setw(11) << m.reference + 1 << std::fixed << std::setprecision(2)
+                  << std::setw(10) << m.angle_diff_deg << " deg" << std::setprecision(1)
+                  << std::setw(7) << 100.0 * m.offset << " cm\n";
+        angles.push_back(m.angle_diff_deg);
+        offsets.push_back(m.offset);
+    }
+    std::cout << "Compared walls with a reference match (precision): " << angles.size() << " of "
+              << other.size() << '\n'
+              << "Reference walls with a compared match (recall):    " << matched_reference
+              << " of " << reference.size() << '\n';
+    if (angles.empty()) return;
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        const std::size_t n = v.size();
+        return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    };
+    std::cout << "Matched walls: median "
+              << std::setprecision(1) << 100.0 * median(offsets) << " cm / "
+              << std::setprecision(2) << median(angles) << " deg, max " << std::setprecision(1)
+              << 100.0 * *std::max_element(offsets.begin(), offsets.end()) << " cm / "
+              << std::setprecision(2) << *std::max_element(angles.begin(), angles.end())
+              << " deg\n";
+}
+
 std::optional<rtvm::OccupancyGrid> compareMaps(
     const std::vector<Eigen::Vector3d>& points, const std::vector<Eigen::Vector3d>& other_points,
     const std::vector<std::uint8_t>& classes, const std::vector<std::size_t>& frame_starts,
@@ -339,6 +485,16 @@ std::optional<rtvm::OccupancyGrid> compareMaps(
         return std::nullopt;
     }
 
+    std::cout << "\n==== Walls: reference ====";
+    const auto ref_walls = saveWalls(reference, grid_path, labels);
+    std::cout << "\n==== Walls: compared ====";
+    const auto oth_walls = saveWalls(other, other_path, labels);
+    cv::Mat both = wallCanvas(reference, labels);
+    drawWalls(both, reference, ref_walls, cv::Scalar(0, 170, 0), false);    // green: reference
+    drawWalls(both, reference, oth_walls, cv::Scalar(200, 0, 200), false);  // magenta: compared
+    const std::filesystem::path both_path = withSuffix(grid_path, "_walls_compare");
+    cv::imwrite(both_path.string(), both);
+
     const rtvm::GridComparison strict = rtvm::compareGrids(reference, other, 0);
     const rtvm::GridComparison near = rtvm::compareGrids(reference, other, 1);
     std::cout << "\n==== Comparison: compared map vs reference ====\n"
@@ -360,6 +516,9 @@ std::optional<rtvm::OccupancyGrid> compareMaps(
               << " cells occupied in both\n"
               << "Saved " << diff_path.string()
               << " (black both, red reference only, blue compared only, white free in both)\n";
+    reportWallMatches(ref_walls, oth_walls);
+    std::cout << "Saved " << both_path.string()
+              << " (green: reference walls, magenta: compared walls)\n";
     return reference;
 }
 
@@ -720,6 +879,7 @@ int main(int argc, char** argv) {
                 built = buildOccupancyGrid(positions, classes, frame_starts, cameras,
                                            world_to_floor);
                 if (!saveOccupancyGrid(*built, grid_path, segmenter != nullptr)) return 1;
+                saveWalls(*built, grid_path, segmenter != nullptr);
             } else {
                 built = compareMaps(positions, compare_positions, classes, frame_starts, cameras,
                                     compare_cameras, world_to_floor, grid_path,

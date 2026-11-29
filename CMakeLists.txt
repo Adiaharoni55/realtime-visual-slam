@@ -117,6 +117,7 @@ add_library(rtvm_core
     src/segmentation.cpp
     src/mapping.cpp
     src/occupancy_grid.cpp
+    src/walls.cpp
 )
 
 # find the version
