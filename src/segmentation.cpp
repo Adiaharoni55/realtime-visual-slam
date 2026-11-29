@@ -33,29 +33,35 @@ std::vector<float> toModelInput(const cv::Mat& bgr) {
     return result;
 }
 
-cv::Mat personMaskFromLogits(const float* logits, int classes, int height, int width,
-                             int person_class) {
-    cv::Mat mask(height, width, CV_8U, cv::Scalar(0));      // all 0 to start
+cv::Mat classMapFromLogits(const float* logits, int classes, int height, int width) {
+    if (classes < 1 || classes > 256) {
+        throw std::invalid_argument("classMapFromLogits: classes must be 1-256");
+    }
+    cv::Mat map(height, width, CV_8U);
+    const int plane = height * width;   // one class's scores
 
-    for (int row = 0; row < mask.rows; ++row) {
-        for (int col = 0; col < mask.cols; ++col) {
+    for (int row = 0; row < height; ++row) {
+        for (int col = 0; col < width; ++col) {
+            const int pixel = row * width + col;
             int best_class = 0;
-            float best_score = logits[row * width + col];
-
+            float best_score = logits[pixel];
             for (int c = 1; c < classes; ++c) {
-                float score = logits[c * height * width + row * width + col];
+                const float score = logits[c * plane + pixel];
                 if (score > best_score) {
                     best_class = c;
                     best_score = score;
                 }
             }
-
-            if (best_class == person_class) {
-                mask.at<uchar>(row, col) = 255;
-            }
+            map.at<uchar>(row, col) = static_cast<uchar>(best_class);
         }
     }
-    return mask;
+    return map;
+}
+
+cv::Mat personMaskFromLogits(const float* logits, int classes, int height, int width,
+                             int person_class) {
+    const cv::Mat map = classMapFromLogits(logits, classes, height, width);
+    return map == person_class;   // 255 where equal, 0 elsewhere
 }
 
 // The ONNX Runtime objects. The session is the loaded model, so it lives as long as the segmenter.
@@ -82,7 +88,7 @@ PersonSegmenter::PersonSegmenter(const std::string& model_path, bool use_coreml)
 
 PersonSegmenter::~PersonSegmenter() = default;
 
-cv::Mat PersonSegmenter::segment(const cv::Mat& bgr) {
+cv::Mat PersonSegmenter::classify(const cv::Mat& bgr) {
     // The model was exported for 640x480.
     constexpr int kWidth = 640;
     constexpr int kHeight = 480;
@@ -106,16 +112,20 @@ cv::Mat PersonSegmenter::segment(const cv::Mat& bgr) {
 
     // Output shape: 1 x classes x height x width.
     const std::vector<std::int64_t> out_shape = outputs[0].GetTensorTypeAndShapeInfo().GetShape();
-    cv::Mat mask = personMaskFromLogits(outputs[0].GetTensorData<float>(),
-                                        static_cast<int>(out_shape[1]),
-                                        static_cast<int>(out_shape[2]),
-                                        static_cast<int>(out_shape[3]));
+    cv::Mat map = classMapFromLogits(outputs[0].GetTensorData<float>(),
+                                     static_cast<int>(out_shape[1]),
+                                     static_cast<int>(out_shape[2]),
+                                     static_cast<int>(out_shape[3]));
 
-    // Back to the input's size. Nearest neighbor: blending would create values between 0 and 255.
-    if (mask.size() != bgr.size()) {
-        cv::resize(mask, mask, bgr.size(), 0, 0, cv::INTER_NEAREST);
+    // Back to the input's size. Nearest neighbor: blending would mix class ids.
+    if (map.size() != bgr.size()) {
+        cv::resize(map, map, bgr.size(), 0, 0, cv::INTER_NEAREST);
     }
-    return mask;
+    return map;
+}
+
+cv::Mat PersonSegmenter::segment(const cv::Mat& bgr) {
+    return classify(bgr) == voc::kPerson;   // 255 where equal, 0 elsewhere
 }
 
 }  // namespace rtvm

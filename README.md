@@ -1,10 +1,10 @@
 # Real-Time Visual SLAM
 
-**Robot-vacuum-style room maps from an iPhone camera.**
+**Camera tracking and robot-vacuum-style room maps, shown live in 3D.**
 
 [![CI](https://github.com/Adiaharoni55/realtime-visual-slam/actions/workflows/ci.yml/badge.svg)](https://github.com/Adiaharoni55/realtime-visual-slam/actions/workflows/ci.yml)
 
-A real-time C++17 SLAM system that tracks a camera and maps a room, the way a robot vacuum does: a top-down occupancy map of walls, furniture and free floor, with paths planned around obstacles. The goal is to run it live on an iPhone without LiDAR. Two deep-learning models make that possible: one predicts depth from a single image, so the phone's camera works as a depth sensor, and one segments people and furniture. Development and evaluation run on the Mac (ONNX Runtime) against TUM RGB-D ground truth; the phone runs the same C++ core with Core ML.
+A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the way a robot vacuum does: a top-down occupancy map of walls, furniture and free floor, with paths planned around obstacles. A deep-learning model (ONNX Runtime in C++) segments people, so tracking ignores them, and furniture, so the map is labeled. Every stage will be shown in [Rerun](https://rerun.io): the camera view with its features, the trajectory against ground truth, loop closures correcting drift, and the map filling in, in recordings that open in a browser. Everything is evaluated against TUM RGB-D ground truth.
 
 > **Status: v0.3, dynamic scenes.** Tracking, bundle adjustment, loop closure and person masking (DeepLabV3-MobileNetV3, ONNX Runtime) work on TUM RGB-D. Results are reported as mean ± std over 5 runs. Next: the occupancy map of a room (Step 6).
 
@@ -18,9 +18,9 @@ A real-time C++17 SLAM system that tracks a camera and maps a room, the way a ro
 | 4. Backend: bundle adjustment, pose graph, loop closure | ✅ Done (v0.2) |
 | 5. Masking moving objects with a deep-learning model (ONNX Runtime) | ✅ Done (v0.3) |
 | 6. Occupancy map of a room: floor plane, log-odds grid, walls, labeled furniture, A\* paths | Next (v0.4) |
-| 7. Learned depth: monocular depth network as a depth source, depth accuracy on TUM | Planned (v0.5) |
-| 8. Your own room: calibrated iPhone recordings, map accuracy against a tape measure | Planned (v0.6) |
-| 9. Live on the iPhone: Core ML, multithreading, profiling, Docker, demo video | Planned (v1.0) |
+| 7. Visualization and demo: Rerun recordings of three sequences, viewable in the browser | Planned (v0.5) |
+| 8. Real-time performance: multithreading, profiling, latency table, live streaming to Rerun | Planned (v0.6) |
+| 9. Results: final tables, Docker, design document | Planned (v1.0) |
 
 ## What works today
 
@@ -107,20 +107,20 @@ python scripts/check_loops.py data/rgbd_dataset_freiburg3_walking_xyz   # last r
 
 ## Pipeline
 
-1. Read frames: TUM RGB-D (indoor, with ground truth) for development, and iPhone recordings of a room. ✅ TUM
-2. Undistort keypoints with each camera's calibration: TUM's published values, and a chessboard calibration of the iPhone. ✅ TUM
-3. Get depth: the Kinect on TUM ✅, or a monocular depth network on the phone.
-4. Segment people ✅ and furniture with an ONNX / Core ML model.
-5. Detect and match ORB features outside the person mask. ✅
-6. Estimate the relative pose with PnP and RANSAC. ✅
-7. Select keyframes and keep a local 3D map. ✅
-8. Optimize with bundle adjustment, a pose graph and loop closure. ✅
-9. Build a 2D occupancy map (walls, furniture, free floor), plan paths on it, and score it against ground truth.
+1. Read frames from TUM RGB-D: indoor sequences with Kinect depth and ground-truth poses. ✅
+2. Undistort keypoints using TUM's published calibration. ✅
+3. Segment people ✅ and furniture with an ONNX model.
+4. Detect and match ORB features outside the person mask. ✅
+5. Estimate the relative pose with PnP and RANSAC. ✅
+6. Select keyframes and keep a local 3D map. ✅
+7. Optimize with bundle adjustment, a pose graph and loop closure. ✅
+8. Build a 2D occupancy map (walls, labeled furniture, free floor) and plan paths on it.
+9. Show every stage in Rerun, and score the trajectory and the map against ground truth.
 
 ## Tech stack
 
 C++17 · CMake + presets · vcpkg · Eigen · OpenCV · Ceres · DBoW2 · yaml-cpp · ONNX Runtime · GoogleTest · GitHub Actions · ASan / UBSan · evo (Python) · PyTorch (model export only)
-*Planned:* Core ML, Swift / SwiftUI, ARKit, CoreMotion, Instruments, Docker, Rerun
+*Planned:* Rerun, TSan, Instruments / Tracy, Docker
 
 ## Build
 

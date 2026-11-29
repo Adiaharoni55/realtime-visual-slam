@@ -58,6 +58,20 @@ TEST(SegmentationTest, PersonMaskFromLogitsPicksTheWinner) {
     EXPECT_EQ(mask.at<uchar>(1, 1), 255);
 }
 
+// The same logits as a class map: each pixel holds the winning class id.
+TEST(SegmentationTest, ClassMapFromLogitsHoldsWinningIds) {
+    const int classes = 21, height = 1, width = 3;
+    std::vector<float> logits(classes * height * width, 0.0f);
+    logits[9 * 3 + 0] = 2.0f;    // pixel 0: chair
+    logits[20 * 3 + 1] = 1.0f;   // pixel 1: tv/monitor
+                                 // pixel 2: all equal -> background
+    const cv::Mat map = rtvm::classMapFromLogits(logits.data(), classes, height, width);
+    ASSERT_EQ(map.type(), CV_8U);
+    EXPECT_EQ(map.at<uchar>(0, 0), rtvm::voc::kChair);
+    EXPECT_EQ(map.at<uchar>(0, 1), rtvm::voc::kTvMonitor);
+    EXPECT_EQ(map.at<uchar>(0, 2), rtvm::voc::kBackground);
+}
+
 TEST(SegmentationTest, MissingModelThrows) {
     EXPECT_THROW(rtvm::PersonSegmenter("does/not/exist.onnx"), std::runtime_error);
 }
@@ -82,4 +96,31 @@ TEST(SegmentationTest, FindsPersonOnRealImage) {
     ASSERT_EQ(mask.type(), CV_8U);
     const double person_share = static_cast<double>(cv::countNonZero(mask)) / mask.total();
     EXPECT_NEAR(person_share, 0.103, 0.02);
+}
+
+// The class map's person pixels are exactly the person mask (same model, same image).
+TEST(SegmentationTest, ClassMapPersonPixelsMatchMask) {
+    const std::string root = std::string(RTVM_CONFIG_DIR) + "/..";
+    const std::string model = root + "/models/deeplabv3_mobilenet.onnx";
+    const std::string image =
+        root + "/data/rgbd_dataset_freiburg3_walking_xyz/rgb/1341846321.637163.png";
+    if (!std::filesystem::exists(model) || !std::filesystem::exists(image)) {
+        GTEST_SKIP() << "model or image not found";
+    }
+
+    const cv::Mat bgr = cv::imread(image, cv::IMREAD_COLOR);
+    ASSERT_FALSE(bgr.empty());
+    rtvm::PersonSegmenter segmenter(model);
+    const cv::Mat classes = segmenter.classify(bgr);
+    const cv::Mat mask = segmenter.segment(bgr);
+
+    ASSERT_EQ(classes.size(), bgr.size());
+    ASSERT_EQ(classes.type(), CV_8U);
+    double max_class = 0.0;
+    cv::minMaxLoc(classes, nullptr, &max_class);
+    EXPECT_LE(max_class, 20.0);   // Pascal VOC: 0-20
+
+    const cv::Mat person = classes == rtvm::voc::kPerson;
+    EXPECT_EQ(cv::countNonZero(person != mask), 0);
+    EXPECT_GT(cv::countNonZero(person), 0);
 }
