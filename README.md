@@ -1,10 +1,12 @@
 # Real-Time Visual SLAM
 
+**Robot-vacuum-style room maps from an iPhone camera.**
+
 [![CI](https://github.com/Adiaharoni55/realtime-visual-slam/actions/workflows/ci.yml/badge.svg)](https://github.com/Adiaharoni55/realtime-visual-slam/actions/workflows/ci.yml)
 
-A real-time C++17 SLAM system that estimates motion and builds a 3D map from a camera and a LiDAR. A deep-learning segmentation model (ONNX Runtime) masks moving objects such as people and cars, so they don't corrupt tracking.
+A real-time C++17 SLAM system that tracks a camera and maps a room, the way a robot vacuum does: a top-down occupancy map of walls, furniture and free floor, with paths planned around obstacles. The goal is to run it live on an iPhone without LiDAR. Two deep-learning models make that possible: one predicts depth from a single image, so the phone's camera works as a depth sensor, and one segments people and furniture. Development and evaluation run on the Mac (ONNX Runtime) against TUM RGB-D ground truth; the phone runs the same C++ core with Core ML.
 
-> **Status: v0.3, dynamic scenes.** A person-segmentation network (DeepLabV3-MobileNetV3, ONNX Runtime) masks keypoints on people. Results are reported as mean ± std over 5 runs. Next: LiDAR + camera fusion on KITTI.
+> **Status: v0.3, dynamic scenes.** Tracking, bundle adjustment, loop closure and person masking (DeepLabV3-MobileNetV3, ONNX Runtime) work on TUM RGB-D. Results are reported as mean ± std over 5 runs. Next: the occupancy map of a room (Step 6).
 
 ## Progress
 
@@ -15,10 +17,10 @@ A real-time C++17 SLAM system that estimates motion and builds a 3D map from a c
 | 3. Visual odometry on TUM RGB-D | ✅ Done (v0.1) |
 | 4. Backend: bundle adjustment, pose graph, loop closure | ✅ Done (v0.2) |
 | 5. Masking moving objects with a deep-learning model (ONNX Runtime) | ✅ Done (v0.3) |
-| 6. LiDAR + camera fusion on KITTI | Planned |
-| 7. Real-time performance: multithreading, profiling | Planned |
-| 8. Docker, ROS 2 node, visualization | Planned |
-| 9. Final results and evaluation | Planned |
+| 6. Occupancy map of a room: floor plane, log-odds grid, walls, labeled furniture, A\* paths | Next (v0.4) |
+| 7. Learned depth: monocular depth network as a depth source, depth accuracy on TUM | Planned (v0.5) |
+| 8. Your own room: calibrated iPhone recordings, map accuracy against a tape measure | Planned (v0.6) |
+| 9. Live on the iPhone: Core ML, multithreading, profiling, Docker, demo video | Planned (v1.0) |
 
 ## What works today
 
@@ -103,19 +105,22 @@ python scripts/check_loops.py data/rgbd_dataset_freiburg3_walking_xyz   # last r
 
 `--start <frame>` skips the first frames (used for the repeated runs).
 
-## Planned pipeline
+## Pipeline
 
-1. Read camera frames (TUM RGB-D, KITTI) and LiDAR scans (KITTI).
-2. Segment moving objects with an ONNX model and build a mask.
-3. Detect and match ORB features outside the mask; estimate motion with PnP + RANSAC.
-4. Project LiDAR points into the image, drop those on moving objects, and align scans with ICP.
-5. Optimize with a pose graph, bundle adjustment and loop closure.
-6. Visualize with Rerun and score against ground truth (ATE / RPE).
+1. Read frames: TUM RGB-D (indoor, with ground truth) for development, and iPhone recordings of a room. ✅ TUM
+2. Undistort keypoints with each camera's calibration: TUM's published values, and a chessboard calibration of the iPhone. ✅ TUM
+3. Get depth: the Kinect on TUM ✅, or a monocular depth network on the phone.
+4. Segment people ✅ and furniture with an ONNX / Core ML model.
+5. Detect and match ORB features outside the person mask. ✅
+6. Estimate the relative pose with PnP and RANSAC. ✅
+7. Select keyframes and keep a local 3D map. ✅
+8. Optimize with bundle adjustment, a pose graph and loop closure. ✅
+9. Build a 2D occupancy map (walls, furniture, free floor), plan paths on it, and score it against ground truth.
 
 ## Tech stack
 
 C++17 · CMake + presets · vcpkg · Eigen · OpenCV · Ceres · DBoW2 · yaml-cpp · ONNX Runtime · GoogleTest · GitHub Actions · ASan / UBSan · evo (Python) · PyTorch (model export only)
-*Planned:* Open3D, Rerun, Docker, ROS 2
+*Planned:* Core ML, Swift / SwiftUI, ARKit, CoreMotion, Instruments, Docker, Rerun
 
 ## Build
 

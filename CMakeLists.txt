@@ -136,12 +136,16 @@ target_link_libraries(rtvm_convert_vocab PRIVATE rtvm_core rtvm_warnings rtvm_sa
 add_executable(rtvm_segment_demo apps/segment_demo.cpp)
 target_link_libraries(rtvm_segment_demo PRIVATE rtvm_core rtvm_warnings rtvm_sanitizers)
 
+# ---- Tool: export a TUM sequence as a colored point cloud (writes output/room_cloud.ply) ----
+add_executable(rtvm_export_cloud apps/export_cloud.cpp)
+target_link_libraries(rtvm_export_cloud PRIVATE rtvm_core rtvm_warnings rtvm_sanitizers)
+
 # The app uses the library (and inherits its PUBLIC include folder)
 target_link_libraries(rtvm PRIVATE rtvm_core)
 
 # Windows finds DLLs next to the program, so copy them there after each build.
 if(WIN32)
-    foreach(app rtvm rtvm_match_demo rtvm_run_vo rtvm_train_vocab rtvm_convert_vocab rtvm_segment_demo)
+    foreach(app rtvm rtvm_match_demo rtvm_run_vo rtvm_train_vocab rtvm_convert_vocab rtvm_segment_demo rtvm_export_cloud)
         add_custom_command(TARGET ${app} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     $<TARGET_RUNTIME_DLLS:${app}> $<TARGET_FILE_DIR:${app}>
