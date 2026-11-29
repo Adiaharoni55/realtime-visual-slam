@@ -3,7 +3,7 @@
 //            [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]
 //            [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]
 //            [--segment <model.onnx>] [--label-examples <folder>] [--compare-poses <file>]
-//            [--path x0 y0 x1 y1] [--robot-radius r]
+//            [--path x0 y0 x1 y1] [--robot-radius r] [--grid-scale N]
 // --floor: also fit the floor plane and print a histogram of point heights above it.
 // --grid:  also fit the floor and save a top-down occupancy grid (5 cm cells) as an image.
 // --segment: run the segmentation model on every used frame. With --grid, people are left out
@@ -15,7 +15,9 @@
 //          <grid>_compare*.png, <grid>_diff.png and IoU numbers.
 // --path:  with --grid, plan a path (A*) from (x0, y0) to (x1, y1), floor coordinates in
 //          meters, for a round robot of --robot-radius meters (default 0.2); without --path,
-//          from the first camera position to the free cell farthest from it. <grid>_path.png.
+//          from the first camera position to the free cell farthest from it. <grid>_path.png
+//          shows the labels, walls and path.
+// --grid-scale: pixels per cell in the walls / path images (default 4).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -111,7 +113,8 @@ void printUsage(const char* program) {
               << " [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]"
               << " [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]"
               << " [--segment <model.onnx>] [--label-examples <folder>]"
-              << " [--compare-poses <file>] [--path x0 y0 x1 y1] [--robot-radius r]\n";
+              << " [--compare-poses <file>] [--path x0 y0 x1 y1] [--robot-radius r]"
+              << " [--grid-scale N]\n";
 }
 
 // Fits the floor to the points and prints the plane, or nothing if no floor is found.
@@ -316,8 +319,10 @@ std::filesystem::path withSuffix(const std::filesystem::path& path, const std::s
     return p;
 }
 
-// The map as a BGR image, kScale pixels per cell, for drawing walls on.
-constexpr int kWallScale = 4;
+// Pixels per cell in the overlay images (walls, path, wall comparison): --grid-scale.
+int g_grid_scale = 4;
+
+// The map as a BGR image, g_grid_scale pixels per cell, for drawing walls on.
 cv::Mat wallCanvas(const rtvm::OccupancyGrid& grid, bool labels) {
     cv::Mat base;
     if (labels) {
@@ -326,14 +331,14 @@ cv::Mat wallCanvas(const rtvm::OccupancyGrid& grid, bool labels) {
         cv::cvtColor(grid.toImage(), base, cv::COLOR_GRAY2BGR);
     }
     cv::Mat big;
-    cv::resize(base, big, cv::Size(), kWallScale, kWallScale, cv::INTER_NEAREST);
+    cv::resize(base, big, cv::Size(), g_grid_scale, g_grid_scale, cv::INTER_NEAREST);
     return big;
 }
 
 cv::Point wallPixel(const rtvm::OccupancyGrid& grid, const Eigen::Vector2d& p) {
     const Eigen::Vector2d c = (p - grid.origin()) / grid.resolution();   // in cells
-    return {static_cast<int>(std::lround(c.x() * kWallScale)),
-            static_cast<int>(std::lround((grid.height() - c.y()) * kWallScale))};
+    return {static_cast<int>(std::lround(c.x() * g_grid_scale)),
+            static_cast<int>(std::lround((grid.height() - c.y()) * g_grid_scale))};
 }
 
 void drawWalls(cv::Mat& image, const rtvm::OccupancyGrid& grid,
@@ -507,6 +512,14 @@ void savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path& path
     cv::flip(zone, zone, 0);   // masks have row = y; images have +y up
     cv::resize(zone, zone, image.size(), 0, 0, cv::INTER_NEAREST);
     image.setTo(cv::Scalar(170, 215, 255), zone);
+    {   // the walls, as in <grid>_walls.png
+        const rtvm::WallParams wp;
+        const auto walls = rtvm::splitManhattan(rtvm::extractWalls(
+                                                    rtvm::wallCandidates(grid, wp.min_height),
+                                                    wp))
+                               .walls;
+        drawWalls(image, grid, walls, cv::Scalar(160, 160, 0), false);   // teal
+    }
     if (route) {
         std::vector<cv::Point> pts;
         for (const rtvm::Cell& c : *route) pts.push_back(wallPixel(grid, center(c)));
@@ -516,7 +529,7 @@ void savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path& path
         const cv::Point np = wallPixel(grid, center(neck->where));
         const cv::Point bp = wallPixel(grid, center(blocker));
         const cv::Scalar magenta(200, 0, 200);
-        const int ring = static_cast<int>(std::lround(neck->clearance * kWallScale));
+        const int ring = static_cast<int>(std::lround(neck->clearance * g_grid_scale));
         cv::circle(image, np, ring, magenta, 2, cv::LINE_AA);
         cv::line(image, np, bp, magenta, 2, cv::LINE_AA);
         std::ostringstream text;
@@ -535,8 +548,9 @@ void savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path& path
     if (g) cv::circle(image, wallPixel(grid, center(*g)), 7, cv::Scalar(0, 0, 230), cv::FILLED);
     const std::filesystem::path out = withSuffix(path, "_path");
     cv::imwrite(out.string(), image);
-    std::cout << "Saved " << out.string() << " (green path, blue start, red goal, light orange: too"
-              << " close for the robot, magenta ring: the widest robot at the narrowest point)\n";
+    std::cout << "Saved " << out.string() << " (green path, blue start, red goal, teal walls, light"
+              << " orange: too close for the robot, magenta ring: the widest robot at the"
+              << " narrowest point)\n";
 }
 
 // Prints how the compared map's walls match the reference walls, both ways.
@@ -809,7 +823,7 @@ int main(int argc, char** argv) {
             arg == "--poses" || arg == "--depth-dir" || arg == "--out" || arg == "--every" ||
             arg == "--step" || arg == "--max-depth" || arg == "--grid" || arg == "--segment" ||
             arg == "--label-examples" || arg == "--compare-poses" ||
-            arg == "--robot-radius";
+            arg == "--robot-radius" || arg == "--grid-scale";
         if (arg == "--path") {   // four values
             if (i + 4 >= argc) {
                 printUsage(argv[0]);
@@ -836,11 +850,13 @@ int main(int argc, char** argv) {
         else if (arg == "--label-examples") examples_dir = argv[++i];
         else if (arg == "--compare-poses") compare_path = argv[++i];
         else if (arg == "--robot-radius") robot_radius = std::stod(argv[++i]);
+        else if (arg == "--grid-scale") g_grid_scale = std::stoi(argv[++i]);
         else positional.push_back(arg);
     }
     if (positional.size() != 2 || every < 1 || step < 1 || max_depth <= 0.0 ||
         (!examples_dir.empty() && (grid_path.empty() || model_path.empty())) ||
-        (!compare_path.empty() && grid_path.empty()) || robot_radius < 0.0) {
+        (!compare_path.empty() && grid_path.empty()) || robot_radius < 0.0 ||
+        g_grid_scale < 1 || g_grid_scale > 20) {
         printUsage(argv[0]);
         return 1;
     }
