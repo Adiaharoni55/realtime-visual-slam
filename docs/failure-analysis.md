@@ -1,6 +1,6 @@
-# Failure analysis (v0.1–v0.3)
+# Failure analysis (v0.1–v0.4)
 
-Sections 1–5 cover the visual odometry of v0.1, section 6 the backend of v0.2, and sections 7–9 loop closure and dynamic scenes (v0.3).
+Sections 1–5 cover the visual odometry of v0.1, section 6 the backend of v0.2, sections 7–9 loop closure and dynamic scenes (v0.3), and section 10 the occupancy map (v0.4).
 
 Frame-to-keyframe RGB-D visual odometry: ORB features, PnP + RANSAC on depth-backprojected points, and a new keyframe after 0.05 m, 5° or fewer than 100 inliers. No backend optimization yet. Evaluated with [evo](https://github.com/MichaelGrupp/evo) (`--align`; RPE over 1-second windows, all pairs).
 
@@ -154,6 +154,16 @@ The two runs are identical until the mask switches on, and the difference lies w
 
 **Hypothesis (not tested):** keypoints on that patch are unreliable because it's blurred and lies on a depth edge, where pixels mix the poster and the wall (as with the plant in section 3). **Experiment:** mask the same patch by hand, and patches of the same size elsewhere, to separate "removing bad keypoints" from chance.
 
+## 10. Three things that broke in the occupancy map (fixed)
+
+All on fr1/room, ground-truth poses unless noted. Measurements in notes/experiments.md (Step 6).
+
+**The desk was chosen as the floor.** The first fit took the plane with the most points: the desk tops (20.8% of the points), 0.75 m above the real floor, with 13% of all points "under the floor". Taking the lowest plane wasn't enough at first: removing a ±2 cm band per round spent 3 of the 4 rounds on desk layers (keyboards and books lie at slightly different heights), and the floor's noisy far points (Kinect at 3–4 m) left it with 4.7% of the points, under the 5% minimum. Fix: each plane claims a ±5 cm slab, so a cluttered desk is used up in one round and the whole noisy floor counts (10.2%). A later synthetic test with ±4 cm noise also showed that 500 RANSAC tries rarely draw three floor points once the floor is ~11% of what's left (50 of 200 seed pairs passed); 4000 tries scored on 5000 random points and 5 refits on the slab pass 199 of 200.
+
+**Rays erased the desks.** In a 2D grid, a ray from the camera (~1.5 m high) to the wall behind a desk crosses the desk's cells, far above them. Per frame a desk cell got ~6 hits (+0.85) and ~100 such rays (−0.4), so desks came out as free floor. Fix: within one frame each cell is updated once, and a cell an obstacle point hit stays occupied (OctoMap's per-scan rule). Occupied cells went from 1,721 to 5,295, and the desks appeared as black blocks.
+
+**One blurry frame made a sofa.** Votes were counted per point, so 42 sampled pixels of a misread desk patch in one frame were 42 votes, and a "sofa" appeared on the map. Fix: one vote per cell per frame, for the cell's most common class that frame, so "3 votes" means "3 frames agree". The label also needs ⅓ of all the cell's votes, background included: a strict majority dropped real monitors, whose 5 cm columns also hold desk and keyboard points (measured: monitors 73 → 17 cells with a majority, 42 with ⅓; the extra cells checked by eye were real).
+
 ## Next steps
 
 | Problem | Fix | Status |
@@ -166,3 +176,4 @@ The two runs are identical until the mask switches on, and the difference lies w
 | BA and loop closure interact; imprecise loops hurt (sections 6 and 8) | weight edges by their uncertainty; global BA after loop closure with merged map points | Planned |
 | Failures while facing the ceiling: too little valid depth (section 9) | keep the motion through failed frames instead of losing it | Planned |
 | Bad regions at depth edges (section 9) | test the hypothesis: mask the patch by hand vs. random patches | Planned |
+| Desk chosen as the floor; desks erased by rays; one-frame labels (section 10) | slab per plane, more RANSAC tries; one update per cell per frame; one vote per cell per frame | Done (v0.4) |
