@@ -21,18 +21,35 @@ struct Plane {
 struct FloorParams {
     int iterations = 500;              // RANSAC tries (3 random points each)
     double inlier_distance = 0.02;     // meters: a point this close to the plane supports it
-    double max_angle_deg = 15.0;       // the floor normal may differ from up_hint by at most this
-    int min_inliers = 50;              // fewer supporting points than this: no floor found
+    double max_angle_deg = 20.0;       // the floor normal may differ from up_hint by at most this
+    // A found plane claims every point within this distance (meters): they count as its support
+    // and are removed before the next round. Thicker than inlier_distance, so that a cluttered
+    // desk top is used up in one round and the floor's noisy far-away points still count.
+    double slab_half_thickness = 0.05;
+    int min_inliers = 50;              // a plane with fewer supporting points ends the search
+    int max_planes = 4;                // how many horizontal planes to look for (floor, desks, ...)
+    double min_fraction = 0.05;        // a floor candidate needs this share of all points
     std::uint32_t seed = 42;           // random seed, so results (and tests) are repeatable
 };
 
-// Finds the floor in a point cloud with RANSAC: the plane with the most inliers whose normal
-// is within max_angle_deg of up_hint (e.g. the direction opposite gravity). The hint is what
-// makes the floor win over a bigger wall. The best plane is then refit on its inliers
-// (least squares). up_hint need not be unit length.
-// Returns nothing if there are fewer than 3 points or no plane reaches min_inliers.
-std::optional<Plane> fitFloorPlane(const std::vector<Eigen::Vector3d>& points,
-                                   const Eigen::Vector3d& up_hint,
-                                   const FloorParams& params = {});
+// A fitted floor and how many points support it.
+struct FloorFit {
+    Plane plane;
+    int inliers = 0;   // points within slab_half_thickness of the plane (not counting points
+                       // already claimed by a plane found in an earlier round)
+};
+
+// Finds the floor in a point cloud with sequential RANSAC. Each round finds the plane with the
+// most inliers whose normal is within max_angle_deg of up_hint (e.g. the direction opposite
+// gravity), refits it on its inliers (least squares), and removes those inliers before the next
+// round (a slab of slab_half_thickness). The hint keeps walls out; up to max_planes horizontal
+// planes are found (floor, desk tops, ...), stopping early at one with fewer than min_inliers.
+// Of the planes holding at least min_fraction of all points, the lowest along up is the floor:
+// a desk can have more points than the floor, but nothing large lies below the floor.
+// up_hint need not be unit length. Repeatable for a given params.seed.
+// Returns nothing if there are fewer than 3 points or no plane qualifies.
+std::optional<FloorFit> fitFloorPlane(const std::vector<Eigen::Vector3d>& points,
+                                      const Eigen::Vector3d& up_hint,
+                                      const FloorParams& params = {});
 
 }  // namespace rtvm

@@ -18,24 +18,36 @@ double angleDeg(const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
 }
 
 // Random point generator with a fixed seed, so every run sees the same cloud.
+// Coordinates are drawn x, then y, then z: a call like f(u(), u(), u()) would leave the order to
+// the compiler, and GCC and Clang would then build different clouds from the same seed.
 class Cloud {
 public:
     // count points on the floor z = 0, x and y in [-2, 2], with +-noise in z.
-    void addFloor(int count, double noise = 0.005) {
-        for (int i = 0; i < count; ++i) points.emplace_back(u(-2, 2), u(-2, 2), u(-noise, noise));
-    }
+    void addFloor(int count, double noise = 0.005) { addBox(count, -2, 2, -2, 2, -noise, noise); }
     // count points on the wall x = 2, y in [-2, 2], z in [0, 2.5], with +-noise in x.
     void addWall(int count, double noise = 0.005) {
-        for (int i = 0; i < count; ++i) points.emplace_back(2.0 + u(-noise, noise), u(-2, 2), u(0, 2.5));
+        addBox(count, 2.0 - noise, 2.0 + noise, -2, 2, 0, 2.5);
+    }
+    // count points on a horizontal rectangle [x0, x1] x [y0, y1] at height z (desk top, step, ...).
+    void addPatch(int count, double z, double x0, double x1, double y0, double y1,
+                  double noise = 0.005) {
+        addBox(count, x0, x1, y0, y1, z - noise, z + noise);
     }
     // count points anywhere in the room's box (clutter / outliers).
-    void addClutter(int count) {
-        for (int i = 0; i < count; ++i) points.emplace_back(u(-2, 2), u(-2, 2), u(0, 2.5));
-    }
+    void addClutter(int count) { addBox(count, -2, 2, -2, 2, 0, 2.5); }
 
     std::vector<Eigen::Vector3d> points;
 
 private:
+    // count points uniformly in the box [x0, x1] x [y0, y1] x [z0, z1].
+    void addBox(int count, double x0, double x1, double y0, double y1, double z0, double z1) {
+        for (int i = 0; i < count; ++i) {
+            const double x = u(x0, x1);
+            const double y = u(y0, y1);
+            const double z = u(z0, z1);
+            points.emplace_back(x, y, z);
+        }
+    }
     double u(double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(rng_); }
     std::mt19937 rng_{1234};
 };
@@ -50,12 +62,59 @@ TEST(FitFloorPlane, FindsCleanFloor) {
     cloud.addFloor(700);
     cloud.addClutter(300);
 
-    const auto plane = rtvm::fitFloorPlane(cloud.points, kUp);
+    const auto fit = rtvm::fitFloorPlane(cloud.points, kUp);
 
-    ASSERT_TRUE(plane.has_value());
-    EXPECT_LT(angleDeg(plane->n, kUp), 1.0);
-    EXPECT_NEAR(plane->d, 0.0, 0.01);
-    EXPECT_NEAR(plane->n.norm(), 1.0, 1e-9);
+    ASSERT_TRUE(fit.has_value());
+    const rtvm::Plane& plane = fit->plane;
+    EXPECT_LT(angleDeg(plane.n, kUp), 1.0);
+    EXPECT_NEAR(plane.d, 0.0, 0.01);
+    EXPECT_NEAR(plane.n.norm(), 1.0, 1e-9);
+    EXPECT_GE(fit->inliers, 650);   // nearly all 700 floor points (clutter adds a few)
+}
+
+// A desk top with twice the floor's points (smaller, denser) wins plain RANSAC; the lowest
+// well-supported plane is still the floor.
+TEST(FitFloorPlane, FloorBeatsDenserDeskAbove) {
+    Cloud cloud;
+    cloud.addFloor(500);
+    cloud.addPatch(1000, 0.75, -0.5, 0.5, -0.3, 0.3);   // 1 m x 0.6 m desk
+
+    const auto fit = rtvm::fitFloorPlane(cloud.points, kUp);
+
+    ASSERT_TRUE(fit.has_value());
+    EXPECT_LT(angleDeg(fit->plane.n, kUp), 1.0);
+    EXPECT_NEAR(fit->plane.d, 0.0, 0.01);
+}
+
+// A noisy floor (+-4 cm, like Kinect depth at 3-4 m) under a dense desk, in a room with a big
+// wall. Only about half the floor lies within inlier_distance, under 5% of all points; the
+// whole floor slab (slab_half_thickness) counts as support, so it still qualifies.
+TEST(FitFloorPlane, NoisyFloorCountsItsWholeSlab) {
+    Cloud cloud;
+    cloud.addFloor(1000, 0.04);
+    cloud.addPatch(3000, 0.75, -0.5, 0.5, -0.3, 0.3);
+    cloud.addWall(8000);
+
+    const auto fit = rtvm::fitFloorPlane(cloud.points, kUp);
+
+    ASSERT_TRUE(fit.has_value());
+    EXPECT_LT(angleDeg(fit->plane.n, kUp), 2.0);   // noisier floor: looser angle
+    EXPECT_NEAR(fit->plane.d, 0.0, 0.01);
+}
+
+// A small patch below the floor (noise, a step down) is lower, but too small to be the floor.
+TEST(FitFloorPlane, IgnoresSmallPatchBelowFloor) {
+    Cloud cloud;
+    cloud.addFloor(3000);
+    cloud.addClutter(900);
+    cloud.addPatch(80, -0.3, 1.0, 1.3, 1.0, 1.3);   // ~2% of the points: above min_inliers,
+                                                    // below min_fraction
+
+    const auto fit = rtvm::fitFloorPlane(cloud.points, kUp);
+
+    ASSERT_TRUE(fit.has_value());
+    EXPECT_LT(angleDeg(fit->plane.n, kUp), 1.0);
+    EXPECT_NEAR(fit->plane.d, 0.0, 0.01);
 }
 
 // A wall with twice as many points as the floor would win plain RANSAC; the hint rejects it.
@@ -64,11 +123,12 @@ TEST(FitFloorPlane, FloorBeatsLargerWallThanksToHint) {
     cloud.addFloor(500);
     cloud.addWall(1000);
 
-    const auto plane = rtvm::fitFloorPlane(cloud.points, kUp);
+    const auto fit = rtvm::fitFloorPlane(cloud.points, kUp);
 
-    ASSERT_TRUE(plane.has_value());
-    EXPECT_LT(angleDeg(plane->n, kUp), 1.0);
-    EXPECT_NEAR(plane->d, 0.0, 0.01);
+    ASSERT_TRUE(fit.has_value());
+    const rtvm::Plane& plane = fit->plane;
+    EXPECT_LT(angleDeg(plane.n, kUp), 1.0);
+    EXPECT_NEAR(plane.d, 0.0, 0.01);
 }
 
 // The hint is only a hint: 10 degrees off (and not unit length), the true floor is still found.
@@ -79,11 +139,12 @@ TEST(FitFloorPlane, ToleratesTiltedHint) {
     const Eigen::Vector3d tilted =
         3.0 * (Eigen::AngleAxisd(10.0 * kDegToRad, Eigen::Vector3d::UnitX()) * kUp);
 
-    const auto plane = rtvm::fitFloorPlane(cloud.points, tilted);
+    const auto fit = rtvm::fitFloorPlane(cloud.points, tilted);
 
-    ASSERT_TRUE(plane.has_value());
-    EXPECT_LT(angleDeg(plane->n, kUp), 1.0);
-    EXPECT_NEAR(plane->d, 0.0, 0.01);
+    ASSERT_TRUE(fit.has_value());
+    const rtvm::Plane& plane = fit->plane;
+    EXPECT_LT(angleDeg(plane.n, kUp), 1.0);
+    EXPECT_NEAR(plane.d, 0.0, 0.01);
 }
 
 // Only a wall: no plane is close enough to the hint, so no floor.

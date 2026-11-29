@@ -1,7 +1,8 @@
 // Exports a TUM sequence as a colored 3D point cloud (PLY), to look at the room before mapping it.
 // Usage: rtvm_export_cloud <TUM folder> <camera yaml>
 //            [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]
-//            [--every N] [--step N] [--max-depth M]
+//            [--every N] [--step N] [--max-depth M] [--floor]
+// --floor: also fit the floor plane and print a histogram of point heights above it.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <opencv2/imgcodecs.hpp>
 
 #include "rtvm/camera.hpp"
+#include "rtvm/mapping.hpp"
 #include "rtvm/motion.hpp"
 #include "rtvm/pose.hpp"
 #include "rtvm/tum_dataset.hpp"
@@ -74,7 +76,59 @@ std::optional<rtvm::Pose> closestPose(const std::vector<rtvm::TimedPose>& poses,
 void printUsage(const char* program) {
     std::cerr << "Usage: " << program << " <TUM folder> <camera yaml>"
               << " [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]"
-              << " [--every N] [--step N] [--max-depth M]\n";
+              << " [--every N] [--step N] [--max-depth M] [--floor]\n";
+}
+
+// Fits the floor to the cloud and prints the plane and a histogram of heights above it.
+// up_hint: the average of the cameras' "up" directions in the world.
+void reportFloor(const std::vector<ColoredPoint>& cloud, const Eigen::Vector3d& up_hint) {
+    std::vector<Eigen::Vector3d> points;
+    points.reserve(cloud.size());
+    for (const ColoredPoint& p : cloud) points.push_back(p.position);
+
+    const std::optional<rtvm::FloorFit> fit = rtvm::fitFloorPlane(points, up_hint);
+    if (!fit) {
+        std::cout << "\nFloor: not found\n";
+        return;
+    }
+    const rtvm::Plane& plane = fit->plane;
+    const int inliers = fit->inliers;
+    const Eigen::Vector3d hint = up_hint.normalized();
+    const double angle_deg =
+        std::acos(std::clamp(plane.n.dot(hint), -1.0, 1.0)) * 180.0 / EIGEN_PI;
+
+    std::cout << std::fixed << std::setprecision(4)
+              << "\nUp hint: (" << hint.x() << ", " << hint.y() << ", " << hint.z() << ")\n"
+              << "Floor: n = (" << plane.n.x() << ", " << plane.n.y() << ", " << plane.n.z()
+              << "), d = " << plane.d << '\n'
+              << "Inliers: " << inliers << " of " << points.size() << " ("
+              << std::setprecision(1) << 100.0 * inliers / points.size() << "%)\n"
+              << "Angle to hint: " << std::setprecision(2) << angle_deg << " deg\n";
+
+    // Heights in 5 cm bins from -0.5 to 2.5 m; points outside that range are counted separately.
+    constexpr double kMin = -0.5, kMax = 2.5, kBin = 0.05;
+    constexpr int kBins = 60;   // (kMax - kMin) / kBin
+    constexpr int kBarWidth = 60;
+    std::vector<int> counts(kBins, 0);
+    int below = 0, above = 0;
+    for (const Eigen::Vector3d& p : points) {
+        const double h = plane.height(p);
+        if (h < kMin) ++below;
+        else if (h >= kMax) ++above;
+        else counts[std::min(kBins - 1, static_cast<int>((h - kMin) / kBin))]++;
+    }
+    const int largest = *std::max_element(counts.begin(), counts.end());
+
+    std::cout << "\nHeight above floor (m)   points\n"
+              << "  below " << std::setprecision(2) << std::setw(5) << kMin << "      "
+              << std::setw(7) << below << '\n';
+    for (int b = 0; b < kBins; ++b) {
+        const double lo = kMin + b * kBin;
+        const int bar = largest > 0 ? (counts[b] * kBarWidth + largest - 1) / largest : 0;
+        std::cout << "  [" << std::setw(5) << lo << ", " << std::setw(5) << lo + kBin << ")  "
+                  << std::setw(7) << counts[b] << ' ' << std::string(bar, '#') << '\n';
+    }
+    std::cout << "  above " << std::setw(5) << kMax << "      " << std::setw(7) << above << '\n';
 }
 
 }  // namespace
@@ -87,6 +141,7 @@ int main(int argc, char** argv) {
     int every = 10;            // use every N-th frame
     int step = 8;              // use every N-th pixel in both directions
     double max_depth = 4.0;    // meters; Kinect depth gets noisy beyond this
+    bool floor = false;        // also fit the floor and print a height histogram
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool takes_value =
@@ -102,6 +157,7 @@ int main(int argc, char** argv) {
         else if (arg == "--every") every = std::stoi(argv[++i]);
         else if (arg == "--step") step = std::stoi(argv[++i]);
         else if (arg == "--max-depth") max_depth = std::stod(argv[++i]);
+        else if (arg == "--floor") floor = true;
         else positional.push_back(arg);
     }
     if (positional.size() != 2 || every < 1 || step < 1 || max_depth <= 0.0) {
@@ -130,6 +186,7 @@ int main(int argc, char** argv) {
 
     std::vector<SamplePixel> samples;   // built from the first image (all have the same size)
     std::vector<ColoredPoint> points;
+    Eigen::Vector3d up_sum = Eigen::Vector3d::Zero();   // sum of the cameras' up in the world
     int used_frames = 0;
     int missing_depth = 0;   // frames with a pose but no readable 16-bit depth image
     for (std::size_t i = 0; i < frames.size(); i += static_cast<std::size_t>(every)) {
@@ -165,6 +222,7 @@ int main(int argc, char** argv) {
             const Eigen::Vector3d in_camera = camera.backproject(s.undistorted, z);
             points.push_back({*pose * in_camera, color.at<cv::Vec3b>(s.v, s.u)});
         }
+        up_sum += pose->rotation() * Eigen::Vector3d(0.0, -1.0, 0.0);   // camera y points down
         ++used_frames;
     }
 
@@ -199,5 +257,7 @@ int main(int argc, char** argv) {
 
     std::cout << "Frames used: " << used_frames << ", points: " << points.size() << '\n'
               << "Saved " << out_path.string() << '\n';
+
+    if (floor) reportFloor(points, up_sum / used_frames);
     return 0;
 }

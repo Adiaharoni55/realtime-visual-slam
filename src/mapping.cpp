@@ -1,6 +1,5 @@
 #include "rtvm/mapping.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <random>
 
@@ -44,16 +43,22 @@ Plane refitPlane(const std::vector<Eigen::Vector3d>& points, const std::vector<i
     return Plane{n, -n.dot(centroid)};
 }
 
-}  // namespace
+// One plane found by fitOnePlane, with the indices of its inliers.
+struct PlaneCandidate {
+    Plane plane;
+    std::vector<int> inliers;
+};
 
-std::optional<Plane> fitFloorPlane(const std::vector<Eigen::Vector3d>& points,
-                                   const Eigen::Vector3d& up_hint, const FloorParams& params) {
-    if (points.size() < 3 || up_hint.norm() < 1e-12) return std::nullopt;
+// One RANSAC round: the plane within max_angle_deg of up (unit) with the most inliers, refit on
+// them. The returned inliers are the points within slab_half_thickness of the refit plane.
+// Nothing if there are fewer than 3 points, fewer than min_inliers support the plane,
+// or the refit tilts past the angle limit.
+std::optional<PlaneCandidate> fitOnePlane(const std::vector<Eigen::Vector3d>& points,
+                                          const Eigen::Vector3d& up, const FloorParams& params,
+                                          std::mt19937& rng) {
+    if (points.size() < 3) return std::nullopt;
 
-    const Eigen::Vector3d up = up_hint.normalized();
     const double min_cos = std::cos(params.max_angle_deg * EIGEN_PI / 180.0);
-
-    std::mt19937 rng(params.seed);
     std::uniform_int_distribution<int> pick(0, static_cast<int>(points.size()) - 1);
 
     std::optional<Plane> best;
@@ -89,7 +94,48 @@ std::optional<Plane> fitFloorPlane(const std::vector<Eigen::Vector3d>& points,
     // (a refit can tilt a weak plane, e.g. one cutting across a wall, past the angle limit).
     const Plane refined = refitPlane(points, inliersOf(points, *best, params.inlier_distance), up);
     if (refined.n.dot(up) < min_cos) return std::nullopt;
-    return refined;
+
+    std::vector<int> inliers = inliersOf(points, refined, params.slab_half_thickness);
+    if (static_cast<int>(inliers.size()) < params.min_inliers) return std::nullopt;
+    return PlaneCandidate{refined, std::move(inliers)};
+}
+
+}  // namespace
+
+std::optional<FloorFit> fitFloorPlane(const std::vector<Eigen::Vector3d>& points,
+                                      const Eigen::Vector3d& up_hint, const FloorParams& params) {
+    if (points.size() < 3 || up_hint.norm() < 1e-12) return std::nullopt;
+
+    const Eigen::Vector3d up = up_hint.normalized();
+    const double min_count = params.min_fraction * static_cast<double>(points.size());
+    std::mt19937 rng(params.seed);   // one generator for all rounds: repeatable with the seed
+
+    std::vector<Eigen::Vector3d> remaining = points;
+    std::optional<FloorFit> floor;
+    for (int round = 0; round < params.max_planes; ++round) {
+        const std::optional<PlaneCandidate> candidate = fitOnePlane(remaining, up, params, rng);
+        if (!candidate) break;   // no more planes with enough support
+
+        const int count = static_cast<int>(candidate->inliers.size());
+        // Lowest along up = smallest height -d = largest d.
+        if (count >= min_count && (!floor || candidate->plane.d > floor->plane.d)) {
+            floor = FloorFit{candidate->plane, count};
+        }
+
+        // Drop this plane's slab before the next round. inliers is sorted, so walk both.
+        std::vector<Eigen::Vector3d> rest;
+        rest.reserve(remaining.size() - candidate->inliers.size());
+        std::size_t k = 0;
+        for (int i = 0; i < static_cast<int>(remaining.size()); ++i) {
+            if (k < candidate->inliers.size() && candidate->inliers[k] == i) {
+                ++k;
+            } else {
+                rest.push_back(remaining[i]);
+            }
+        }
+        remaining = std::move(rest);
+    }
+    return floor;
 }
 
 }  // namespace rtvm
