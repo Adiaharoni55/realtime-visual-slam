@@ -11,33 +11,55 @@ find_package(OpenCV CONFIG REQUIRED)
 find_package(Ceres CONFIG REQUIRED)
 
 # ---- ONNX Runtime (official prebuilt binaries, downloaded at configure time) ----
-set(ORT_VERSION "1.31.1")   # from https://github.com/microsoft/onnxruntime/releases
-set(ORT_BASE "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}")
-if(APPLE)
-    set(ORT_URL "${ORT_BASE}/onnxruntime-osx-arm64-${ORT_VERSION}.tgz")
-elseif(WIN32)
-    set(ORT_URL "${ORT_BASE}/onnxruntime-win-x64-${ORT_VERSION}.zip")
-else()
-    set(ORT_URL "${ORT_BASE}/onnxruntime-linux-x64-${ORT_VERSION}.tgz")
+# Taken from Microsoft's NuGet package, which holds the Linux, macOS and Windows
+# builds in one file. (The GitHub release downloads stopped working in Nov 2026.)
+set(ORT_VERSION "1.31.1")
+set(ORT_SHA256  "6871ccbc97f3d5bdb4095a1dcec33aa78d56f6ed8de5980ef5fa1d9f2e7c679a")
+set(ORT_URL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg")
+set(ORT_DIR "${CMAKE_BINARY_DIR}/_deps/onnxruntime-${ORT_VERSION}")
+
+if(NOT EXISTS "${ORT_DIR}/.done")
+    message(STATUS "Downloading ONNX Runtime ${ORT_VERSION} (~160 MB)")
+    file(DOWNLOAD "${ORT_URL}" "${ORT_DIR}.nupkg"
+         EXPECTED_HASH SHA256=${ORT_SHA256} SHOW_PROGRESS)
+    file(ARCHIVE_EXTRACT INPUT "${ORT_DIR}.nupkg" DESTINATION "${ORT_DIR}"
+         PATTERNS "build/native/include/*" "runtimes/linux-x64/*"
+                  "runtimes/osx-arm64/*" "runtimes/win-x64/*")
+    file(REMOVE "${ORT_DIR}.nupkg")
+    file(TOUCH "${ORT_DIR}/.done")
 endif()
 
-include(FetchContent)
-FetchContent_Declare(onnxruntime URL "${ORT_URL}" DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-FetchContent_MakeAvailable(onnxruntime)   # unpacks to ${onnxruntime_SOURCE_DIR}
+if(APPLE)
+    set(ORT_LIB_DIR "${ORT_DIR}/runtimes/osx-arm64/native")
+elseif(WIN32)
+    set(ORT_LIB_DIR "${ORT_DIR}/runtimes/win-x64/native")
+else()
+    set(ORT_LIB_DIR "${ORT_DIR}/runtimes/linux-x64/native")
+endif()
 
 add_library(onnxruntime::onnxruntime SHARED IMPORTED)
 set_target_properties(onnxruntime::onnxruntime PROPERTIES
-    INTERFACE_INCLUDE_DIRECTORIES "${onnxruntime_SOURCE_DIR}/include")
-if(APPLE)
+    INTERFACE_INCLUDE_DIRECTORIES "${ORT_DIR}/build/native/include")
+if(WIN32)
     set_target_properties(onnxruntime::onnxruntime PROPERTIES
-        IMPORTED_LOCATION "${onnxruntime_SOURCE_DIR}/lib/libonnxruntime.dylib")
-elseif(WIN32)
-    set_target_properties(onnxruntime::onnxruntime PROPERTIES
-        IMPORTED_LOCATION "${onnxruntime_SOURCE_DIR}/lib/onnxruntime.dll"
-        IMPORTED_IMPLIB   "${onnxruntime_SOURCE_DIR}/lib/onnxruntime.lib")
+        IMPORTED_LOCATION "${ORT_LIB_DIR}/onnxruntime.dll"
+        IMPORTED_IMPLIB   "${ORT_LIB_DIR}/onnxruntime.lib")
 else()
+    # The library calls itself libonnxruntime.1.dylib / libonnxruntime.so.1, so our
+    # programs look for that file name when they start. NuGet ships only the plain
+    # name, so make a copy with the name they look for.
+    if(APPLE)
+        set(ORT_PLAIN "libonnxruntime.dylib")
+        set(ORT_SONAME "libonnxruntime.1.dylib")
+    else()
+        set(ORT_PLAIN "libonnxruntime.so")
+        set(ORT_SONAME "libonnxruntime.so.1")
+    endif()
+    if(NOT EXISTS "${ORT_LIB_DIR}/${ORT_SONAME}")
+        file(COPY_FILE "${ORT_LIB_DIR}/${ORT_PLAIN}" "${ORT_LIB_DIR}/${ORT_SONAME}")
+    endif()
     set_target_properties(onnxruntime::onnxruntime PROPERTIES
-        IMPORTED_LOCATION "${onnxruntime_SOURCE_DIR}/lib/libonnxruntime.so")
+        IMPORTED_LOCATION "${ORT_LIB_DIR}/${ORT_SONAME}")
 endif()
 
 # DBoW2's own CMake config is outdated (no target, release library only), so define
