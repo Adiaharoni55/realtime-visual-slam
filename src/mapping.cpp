@@ -102,6 +102,27 @@ std::optional<PlaneCandidate> fitOnePlane(const std::vector<Eigen::Vector3d>& po
 
 }  // namespace
 
+Eigen::Isometry3d floorFrame(const Plane& plane) {
+    const Eigen::Vector3d z = plane.n;
+    // World x without its component along n; fall back to world y if x is (almost) along n.
+    Eigen::Vector3d x = Eigen::Vector3d::UnitX() - z.x() * z;
+    if (x.norm() < 1e-3) x = Eigen::Vector3d::UnitY() - z.y() * z;
+    x.normalize();
+    const Eigen::Vector3d y = z.cross(x);
+    const Eigen::Vector3d origin = -plane.d * z;   // on the plane: n·origin + d = 0
+
+    // The rows of R are the floor axes in world coordinates, so R * v gives v's floor coordinates.
+    Eigen::Matrix3d R;
+    R.row(0) = x.transpose();
+    R.row(1) = y.transpose();
+    R.row(2) = z.transpose();
+
+    Eigen::Isometry3d world_to_floor = Eigen::Isometry3d::Identity();
+    world_to_floor.linear() = R;
+    world_to_floor.translation() = -R * origin;   // p_floor = R * (p - origin)
+    return world_to_floor;
+}
+
 std::optional<FloorFit> fitFloorPlane(const std::vector<Eigen::Vector3d>& points,
                                       const Eigen::Vector3d& up_hint, const FloorParams& params) {
     if (points.size() < 3 || up_hint.norm() < 1e-12) return std::nullopt;

@@ -4,10 +4,48 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
+#include "rtvm/segmentation.hpp"   // Pascal VOC class ids
+
 namespace rtvm {
+
+CellLabel labelForVocClass(std::uint8_t voc_class) {
+    switch (voc_class) {
+        case voc::kChair: return CellLabel::kChair;
+        case voc::kDiningTable: return CellLabel::kTable;
+        case voc::kPottedPlant: return CellLabel::kPlant;
+        case voc::kSofa: return CellLabel::kSofa;
+        case voc::kTvMonitor: return CellLabel::kMonitor;
+        default: return CellLabel::kObstacle;
+    }
+}
+
+std::string labelName(CellLabel label) {
+    switch (label) {
+        case CellLabel::kChair: return "chair";
+        case CellLabel::kTable: return "table";
+        case CellLabel::kPlant: return "plant";
+        case CellLabel::kSofa: return "sofa";
+        case CellLabel::kMonitor: return "monitor";
+        case CellLabel::kObstacle: break;
+    }
+    return "obstacle";
+}
+
+cv::Vec3b labelColor(CellLabel label) {   // BGR
+    switch (label) {
+        case CellLabel::kChair: return {40, 40, 220};      // red
+        case CellLabel::kTable: return {220, 120, 30};     // blue
+        case CellLabel::kPlant: return {40, 170, 40};      // green
+        case CellLabel::kSofa: return {200, 50, 200};      // magenta
+        case CellLabel::kMonitor: return {0, 190, 250};    // amber
+        case CellLabel::kObstacle: break;
+    }
+    return {0, 0, 0};                                      // black
+}
 
 std::vector<Cell> traceLine(Cell a, Cell b) {
     // Bresenham for all octants: step along x and/or y, keeping err = how far the line is from
@@ -41,7 +79,9 @@ OccupancyGrid::OccupancyGrid(double resolution, Eigen::Vector2d origin, int widt
     if (resolution <= 0.0 || width <= 0 || height <= 0) {
         throw std::invalid_argument("OccupancyGrid: resolution and size must be positive");
     }
-    log_odds_.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(height), 0.0f);
+    const std::size_t cells = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    log_odds_.assign(cells, 0.0f);
+    votes_.assign(cells, {});
 }
 
 OccupancyGrid OccupancyGrid::covering(const std::vector<Eigen::Vector3d>& points,
@@ -93,6 +133,16 @@ double OccupancyGrid::probability(Cell cell) const {
 void OccupancyGrid::integrate(const Eigen::Vector3d& camera,
                               const std::vector<Eigen::Vector3d>& points,
                               const GridParams& params) {
+    integrate(camera, points, std::vector<std::uint8_t>(points.size(), voc::kBackground), params);
+}
+
+void OccupancyGrid::integrate(const Eigen::Vector3d& camera,
+                              const std::vector<Eigen::Vector3d>& points,
+                              const std::vector<std::uint8_t>& classes,
+                              const GridParams& params) {
+    if (classes.size() != points.size()) {
+        throw std::invalid_argument("OccupancyGrid::integrate: one class per point needed");
+    }
     const std::optional<Cell> start = worldToCell(camera.x(), camera.y());
     if (!start) return;
 
@@ -103,12 +153,16 @@ void OccupancyGrid::integrate(const Eigen::Vector3d& camera,
     //   at 1.5 m height; without this rule those rays would erase the desk.
     enum : unsigned char { kNone = 0, kFree = 1, kOccupied = 2 };
     std::vector<unsigned char> verdict(log_odds_.size(), kNone);
+    // This frame's obstacle points per cell and label; each hit cell then casts one vote.
+    std::vector<std::array<std::uint16_t, kNumCellLabels>> frame_counts(log_odds_.size());
     auto mark = [&](Cell c, unsigned char v) {
         unsigned char& m = verdict[static_cast<std::size_t>(index(c))];
         m = std::max(m, v);   // occupied wins over free
     };
 
-    for (const Eigen::Vector3d& p : points) {
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        if (classes[i] == voc::kPerson) continue;   // people move: not part of the map
+        const Eigen::Vector3d& p = points[i];
         const double h = p.z();
         const bool obstacle = h >= params.h_min && h <= params.h_max;
         const bool on_floor = std::abs(h) < params.floor_band;
@@ -119,13 +173,70 @@ void OccupancyGrid::integrate(const Eigen::Vector3d& camera,
 
         for (const Cell& c : traceLine(*start, *end)) mark(c, kFree);   // seen through
         mark(*end, obstacle ? kOccupied : kFree);
+
+        if (obstacle) {
+            std::uint16_t& n = frame_counts[static_cast<std::size_t>(index(*end))]
+                                           [static_cast<std::size_t>(labelForVocClass(classes[i]))];
+            if (n < std::numeric_limits<std::uint16_t>::max()) ++n;
+        }
     }
 
     for (std::size_t i = 0; i < verdict.size(); ++i) {
         if (verdict[i] == kNone) continue;
         const float delta = verdict[i] == kOccupied ? params.l_occ : params.l_free;
         log_odds_[i] = std::clamp(log_odds_[i] + delta, -kMaxLogOdds, kMaxLogOdds);
+
+        // One label vote per cell per frame: for the label most of this frame's points in the
+        // cell had (ties go to the lower index, so to "none" first). A blurry frame that
+        // misreads a patch then counts once, not once per sampled pixel.
+        const auto& counts = frame_counts[i];
+        const auto top = std::max_element(counts.begin(), counts.end());
+        if (*top == 0) continue;   // no obstacle point in this cell this frame
+        std::uint16_t& v = votes_[i][static_cast<std::size_t>(top - counts.begin())];
+        if (v < std::numeric_limits<std::uint16_t>::max()) ++v;
     }
+}
+
+const std::array<std::uint16_t, kNumCellLabels>& OccupancyGrid::votes(Cell cell) const {
+    return votes_[static_cast<std::size_t>(index(cell))];
+}
+
+std::optional<CellLabel> OccupancyGrid::label(Cell cell, int min_label_votes) const {
+    if (logOdds(cell) < 0.1f) return std::nullopt;   // not occupied
+
+    const auto& v = votes(cell);
+    // The furniture label with the most votes...
+    int best = 1;
+    for (int k = 2; k < kNumCellLabels; ++k) {
+        if (v[static_cast<std::size_t>(k)] > v[static_cast<std::size_t>(best)]) best = k;
+    }
+    // ...must have min_label_votes and a majority of all votes, "none" included: a wall seen
+    // 40 times as background and 3 times as chair stays a wall.
+    const int best_votes = v[static_cast<std::size_t>(best)];
+    const int all_votes = std::accumulate(v.begin(), v.end(), 0);
+    if (best_votes >= min_label_votes && 2 * best_votes > all_votes) {
+        return static_cast<CellLabel>(best);
+    }
+    return CellLabel::kObstacle;
+}
+
+cv::Mat OccupancyGrid::toLabelImage(int min_label_votes) const {
+    cv::Mat image(height_, width_, CV_8UC3);
+    for (int y = 0; y < height_; ++y) {
+        auto* row = image.ptr<cv::Vec3b>(height_ - 1 - y);   // flip: +y up
+        for (int x = 0; x < width_; ++x) {
+            const Cell c{x, y};
+            const float l = logOdds(c);
+            if (std::abs(l) < 0.1f) {
+                row[x] = {128, 128, 128};
+            } else if (l < 0.0f) {
+                row[x] = {255, 255, 255};
+            } else {
+                row[x] = labelColor(*label(c, min_label_votes));
+            }
+        }
+    }
+    return image;
 }
 
 cv::Mat OccupancyGrid::toImage() const {

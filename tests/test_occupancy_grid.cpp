@@ -7,6 +7,7 @@
 #include <Eigen/Core>
 
 #include "rtvm/occupancy_grid.hpp"
+#include "rtvm/segmentation.hpp"
 
 using rtvm::Cell;
 
@@ -238,4 +239,145 @@ TEST(OccupancyGrid, FloorPointClearsEndCell) {
     grid.integrate({0.0, 0.0, 1.0}, {{1.5, 0.0, 0.01}});
     EXPECT_LT(grid.logOdds(*grid.worldToCell(1.5, 0.0)), 0.0f);
     EXPECT_LT(grid.logOdds(*grid.worldToCell(0.75, 0.0)), 0.0f);
+}
+
+// ---- Semantic labels ----
+
+// The wall scene, every point segmented as "chair": the wall cells end up labeled chair.
+TEST(OccupancyGridLabels, ChairWallIsLabeledChair) {
+    std::vector<Eigen::Vector3d> wall;
+    for (int iy = 0; iy <= 100; ++iy) {
+        for (int iz = 0; iz <= 10; ++iz) wall.emplace_back(2.0, -1.0 + 0.02 * iy, 0.05 * iz);
+    }
+    const std::vector<std::uint8_t> classes(wall.size(), rtvm::voc::kChair);
+    rtvm::OccupancyGrid grid(0.05, Eigen::Vector2d(-0.5, -1.5), 60, 60);
+    for (int frame = 0; frame < 10; ++frame) grid.integrate({0.0, 0.0, 1.0}, wall, classes);
+
+    for (double y = -0.95; y <= 0.95; y += 0.05) {
+        const auto label = grid.label(*grid.worldToCell(2.0, y));
+        ASSERT_TRUE(label.has_value()) << "y = " << y;   // occupied
+        EXPECT_EQ(*label, rtvm::CellLabel::kChair) << "y = " << y;
+    }
+    EXPECT_FALSE(grid.label(*grid.worldToCell(1.0, 0.0)).has_value());   // free: no label
+
+    const cv::Mat image = grid.toLabelImage();
+    ASSERT_EQ(image.type(), CV_8UC3);
+    const rtvm::Cell c = *grid.worldToCell(2.0, 0.0);
+    EXPECT_EQ(image.at<cv::Vec3b>(grid.height() - 1 - c.y, c.x),
+              rtvm::labelColor(rtvm::CellLabel::kChair));
+}
+
+// Points on a person leave the grid exactly as it was: no rays, no hits, no votes.
+TEST(OccupancyGridLabels, PersonPointsChangeNothing) {
+    std::vector<Eigen::Vector3d> points;
+    for (int i = 0; i <= 20; ++i) {
+        points.emplace_back(1.5, -0.5 + 0.05 * i, 0.5);    // body
+        points.emplace_back(1.5, -0.5 + 0.05 * i, 0.01);   // feet on the floor
+    }
+    const std::vector<std::uint8_t> classes(points.size(), rtvm::voc::kPerson);
+    rtvm::OccupancyGrid grid(0.05, Eigen::Vector2d(-1.0, -1.0), 60, 40);
+    for (int frame = 0; frame < 5; ++frame) grid.integrate({0.0, 0.0, 1.0}, points, classes);
+
+    for (int y = 0; y < grid.height(); ++y) {
+        for (int x = 0; x < grid.width(); ++x) {
+            ASSERT_FLOAT_EQ(grid.logOdds({x, y}), 0.0f);
+            for (std::uint16_t v : grid.votes({x, y})) ASSERT_EQ(v, 0);
+        }
+    }
+}
+
+namespace {
+
+// One cell at (1.51, 0.01), seen in several frames. Each frame is the list of VOC classes of
+// the obstacle points that land in the cell in that frame.
+rtvm::OccupancyGrid cellSeenIn(const std::vector<std::vector<std::uint8_t>>& frames) {
+    rtvm::OccupancyGrid grid(0.05, Eigen::Vector2d(-1.0, -1.0), 60, 40);
+    for (const auto& classes : frames) {
+        const std::vector<Eigen::Vector3d> points(classes.size(), Eigen::Vector3d(1.51, 0.01, 0.5));
+        grid.integrate({0.0, 0.0, 1.0}, points, classes);
+    }
+    return grid;
+}
+
+// n frames whose points in the cell all have the given class.
+std::vector<std::vector<std::uint8_t>> frames(int n, std::uint8_t voc_class, int points = 1) {
+    const std::vector<std::uint8_t> one_frame(static_cast<std::size_t>(points), voc_class);
+    return std::vector<std::vector<std::uint8_t>>(static_cast<std::size_t>(n), one_frame);
+}
+
+std::vector<std::vector<std::uint8_t>> operator+(std::vector<std::vector<std::uint8_t>> a,
+                                                 const std::vector<std::vector<std::uint8_t>>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+rtvm::CellLabel labelOf(const rtvm::OccupancyGrid& grid) {
+    return *grid.label(*grid.worldToCell(1.51, 0.01));
+}
+
+int votesFor(const rtvm::OccupancyGrid& grid, rtvm::CellLabel label) {
+    return grid.votes(*grid.worldToCell(1.51, 0.01))[static_cast<std::size_t>(label)];
+}
+
+}  // namespace
+
+// Votes count frames, not points: one frame with 42 "sofa" points (a blurry misread) is one
+// vote and gives no label; the same class in 3 frames does.
+TEST(OccupancyGridLabels, OneBadFrameNoLabelThreeFramesLabel) {
+    const rtvm::OccupancyGrid one_frame = cellSeenIn(frames(1, rtvm::voc::kSofa, 42));
+    EXPECT_EQ(votesFor(one_frame, rtvm::CellLabel::kSofa), 1);
+    EXPECT_EQ(labelOf(one_frame), rtvm::CellLabel::kObstacle);
+
+    const rtvm::OccupancyGrid three_frames = cellSeenIn(frames(3, rtvm::voc::kChair));
+    EXPECT_EQ(votesFor(three_frames, rtvm::CellLabel::kChair), 3);
+    EXPECT_EQ(labelOf(three_frames), rtvm::CellLabel::kChair);
+}
+
+// The majority counts "none" too: a wall seen 40 times as background and 3 times as chair
+// stays an unlabeled obstacle.
+TEST(OccupancyGridLabels, BackgroundVotesCountInMajority) {
+    const rtvm::OccupancyGrid wall =
+        cellSeenIn(frames(40, rtvm::voc::kBackground) + frames(3, rtvm::voc::kChair));
+    EXPECT_EQ(votesFor(wall, rtvm::CellLabel::kObstacle), 40);
+    EXPECT_EQ(votesFor(wall, rtvm::CellLabel::kChair), 3);
+    EXPECT_EQ(labelOf(wall), rtvm::CellLabel::kObstacle);
+
+    // 4 chair frames vs 3 background frames: a majority, so chair.
+    const rtvm::OccupancyGrid chair =
+        cellSeenIn(frames(3, rtvm::voc::kBackground) + frames(4, rtvm::voc::kChair));
+    EXPECT_EQ(labelOf(chair), rtvm::CellLabel::kChair);
+}
+
+// Within one frame the cell votes for the class most of its points had; ties go to "none".
+TEST(OccupancyGridLabels, OneVotePerFrameForTheMostCommonClass) {
+    using V = std::vector<std::uint8_t>;
+    const std::uint8_t chair = rtvm::voc::kChair, bg = rtvm::voc::kBackground;
+    const rtvm::OccupancyGrid grid = cellSeenIn({V{chair, chair, bg}, V{chair, bg}});
+    EXPECT_EQ(votesFor(grid, rtvm::CellLabel::kChair), 1);      // frame 1: 2 chair vs 1 none
+    EXPECT_EQ(votesFor(grid, rtvm::CellLabel::kObstacle), 1);   // frame 2: tie -> none
+}
+
+// 2 chair frames + 2 table frames: no class has 3 votes or a majority, so unlabeled.
+TEST(OccupancyGridLabels, TiedVotesStayUnlabeled) {
+    const rtvm::OccupancyGrid grid =
+        cellSeenIn(frames(2, rtvm::voc::kChair) + frames(2, rtvm::voc::kDiningTable));
+    EXPECT_EQ(votesFor(grid, rtvm::CellLabel::kChair), 2);
+    EXPECT_EQ(votesFor(grid, rtvm::CellLabel::kTable), 2);
+    EXPECT_EQ(labelOf(grid), rtvm::CellLabel::kObstacle);
+}
+
+// The two rules separately: 3 vs 3 has enough votes but no majority; 3 vs 2 wins; 2 vs 0 has
+// a majority but too few votes.
+TEST(OccupancyGridLabels, LabelNeedsThreeVotesAndAMajority) {
+    const std::uint8_t chair = rtvm::voc::kChair, table = rtvm::voc::kDiningTable;
+    EXPECT_EQ(labelOf(cellSeenIn(frames(3, chair) + frames(3, table))), rtvm::CellLabel::kObstacle);
+    EXPECT_EQ(labelOf(cellSeenIn(frames(3, chair) + frames(2, table))), rtvm::CellLabel::kChair);
+    EXPECT_EQ(labelOf(cellSeenIn(frames(2, chair))), rtvm::CellLabel::kObstacle);
+}
+
+TEST(OccupancyGridLabels, ClassesMustMatchPoints) {
+    rtvm::OccupancyGrid grid(0.05, Eigen::Vector2d::Zero(), 10, 10);
+    const std::vector<Eigen::Vector3d> one_point{{0.3, 0.3, 0.5}};
+    const std::vector<std::uint8_t> no_classes;
+    EXPECT_THROW(grid.integrate({0.1, 0.1, 1.0}, one_point, no_classes), std::invalid_argument);
 }

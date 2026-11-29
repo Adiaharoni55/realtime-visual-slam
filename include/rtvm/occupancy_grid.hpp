@@ -1,6 +1,9 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <Eigen/Core>
@@ -20,6 +23,23 @@ inline bool operator!=(const Cell& a, const Cell& b) { return !(a == b); }
 // Neighboring cells touch at least at a corner (8-connected); a == b gives an empty list.
 std::vector<Cell> traceLine(Cell a, Cell b);
 
+// What an occupied cell is, from the segmentation votes of the points that hit it.
+enum class CellLabel : std::uint8_t {
+    kObstacle = 0,   // occupied, but no furniture class won ("unlabeled obstacle")
+    kChair,
+    kTable,          // VOC "dining table"; desks get it too
+    kPlant,
+    kSofa,
+    kMonitor,        // VOC "tv/monitor"
+};
+constexpr int kNumCellLabels = 6;
+
+// The furniture label for a Pascal VOC class; kObstacle for every other class.
+CellLabel labelForVocClass(std::uint8_t voc_class);
+// A short name ("chair", "table", ...) and the color used in label images (BGR).
+std::string labelName(CellLabel label);
+cv::Vec3b labelColor(CellLabel label);
+
 // How one depth point changes the grid. Heights are above the floor, in meters.
 struct GridParams {
     double h_min = 0.10;          // obstacle band: a point this high...
@@ -28,6 +48,8 @@ struct GridParams {
     float l_occ = 0.85f;          // log-odds added to the cell an obstacle point hits
     float l_free = -0.4f;         // log-odds added to each cell a ray passes (weaker on purpose:
                                   // one ray grazing an edge shouldn't erase a wall)
+    int min_label_votes = 3;      // a furniture label needs votes from this many frames...
+                                  // ...and more than half of all the cell's votes
 };
 
 // A top-down occupancy grid in floor coordinates. Each cell holds the log-odds that it is
@@ -66,9 +88,30 @@ public:
     void integrate(const Eigen::Vector3d& camera, const std::vector<Eigen::Vector3d>& points,
                    const GridParams& params = {});
 
+    // The same, with each point's Pascal VOC class (from the segmenter; classes[i] belongs to
+    // points[i]). People are skipped entirely: no ray, no hit (a walking person isn't an
+    // obstacle). Each cell an obstacle point hit gets one label vote per frame: for the label
+    // most of this frame's points in it had (ties: "none" first), so votes count frames.
+    // Throws std::invalid_argument if the sizes differ.
+    void integrate(const Eigen::Vector3d& camera, const std::vector<Eigen::Vector3d>& points,
+                   const std::vector<std::uint8_t>& classes, const GridParams& params = {});
+
+    // The votes a cell has received (one per frame), indexed by CellLabel (kObstacle = none).
+    const std::array<std::uint16_t, kNumCellLabels>& votes(Cell cell) const;
+
+    // An occupied cell's label: the furniture class with the most votes if it has at least
+    // min_label_votes and more than half of all the cell's votes ("none" included),
+    // else kObstacle.
+    // Nothing for a cell that isn't occupied (log-odds below 0.1).
+    std::optional<CellLabel> label(Cell cell, int min_label_votes = 3) const;
+
     // One pixel per cell (CV_8UC1), +y up: unknown (|l| < 0.1) is 128 gray, otherwise
     // 255 * (1 - probability): white = free, black = occupied.
     cv::Mat toImage() const;
+
+    // CV_8UC3 (BGR), +y up: free white, unknown gray, unlabeled obstacle black, furniture in
+    // its labelColor. Free / unknown / occupied as in toImage, with 0.1 as the threshold.
+    cv::Mat toLabelImage(int min_label_votes = 3) const;
 
     double resolution() const { return resolution_; }
     Eigen::Vector2d origin() const { return origin_; }
@@ -83,6 +126,7 @@ private:
     int width_;
     int height_;
     std::vector<float> log_odds_;   // row-major: index = y * width + x
+    std::vector<std::array<std::uint16_t, kNumCellLabels>> votes_;   // same layout
 };
 
 }  // namespace rtvm
