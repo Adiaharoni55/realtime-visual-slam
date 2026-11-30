@@ -166,6 +166,33 @@ target_link_libraries(rtvm_segment_demo PRIVATE rtvm_core rtvm_warnings rtvm_san
 add_executable(rtvm_export_cloud apps/export_cloud.cpp)
 target_link_libraries(rtvm_export_cloud PRIVATE rtvm_core rtvm_warnings rtvm_sanitizers)
 
+# ---- Optional: Rerun visualization (OFF by default, so CI and the core library don't change) ----
+option(RTVM_WITH_RERUN "Build Rerun visualization" OFF)
+
+if(RTVM_WITH_RERUN)
+    include(FetchContent)
+    FetchContent_Declare(rerun_sdk
+        URL https://github.com/rerun-io/rerun/releases/download/0.44.0/rerun_cpp_sdk.zip
+        URL_HASH SHA256=3371937e631b25b69af732672994d5a3f1d7d4e352c67dbc22b95f1feae2c6ab
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        SYSTEM)   # treat Rerun's headers like system headers: no warnings from them
+    # The SDK builds Arrow as a separate project and hands it our toolchain file. With vcpkg's
+    # toolchain, Arrow's own vcpkg.json makes vcpkg install Arrow's (old) dependencies, which
+    # fails. Arrow's minimal build doesn't need them, so hide the toolchain inside this block.
+    block()
+        set(CMAKE_TOOLCHAIN_FILE "")
+        FetchContent_MakeAvailable(rerun_sdk)
+    endblock()
+
+    add_executable(rtvm_rerun_demo apps/rerun_demo.cpp)
+    target_link_libraries(rtvm_rerun_demo PRIVATE rtvm_core rerun_sdk rtvm_warnings rtvm_sanitizers)
+    # Rerun's prebuilt library targets a newer macOS (26.5) than our build (26.0), so the
+    # linker prints one warning per object file. Harmless here; silence linker warnings.
+    if(APPLE)
+        target_link_options(rtvm_rerun_demo PRIVATE -Wl,-w)
+    endif()
+endif()
+
 # The app uses the library (and inherits its PUBLIC include folder)
 target_link_libraries(rtvm PRIVATE rtvm_core)
 
