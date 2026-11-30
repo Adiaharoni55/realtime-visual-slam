@@ -7,8 +7,8 @@ pip install rerun-sdk==0.44.0          # the viewer; must match the recordings' 
 rerun fr2_desk.rrd
 ```
 
-(The files are built by the commands in the README; the published copies are on the
-releases page.)
+Or open them in the browser with the links at the top of the README; nothing to install.
+The commands that build them are in the README's Reproduce section.
 
 In the two SLAM recordings, keep the timeline (bottom left) on **playback**: on that timeline
 the loop-closure correction is animated.
@@ -18,7 +18,9 @@ the loop-closure correction is animated.
 A handheld camera circles a desk (TUM fr2/desk, 2,965 frames).
 
 - **3D scene:** the estimated camera path (blue) against motion-capture ground truth (gray),
-  keyframes (orange arrows), and the sparse map points they triangulated.
+  keyframes (orange arrows), and the sparse map points they triangulated. The dense desk
+  behind them is a point cloud from the motion-capture poses and the depth images: the real
+  scene, for orientation, not SLAM's output.
 - **Camera:** ORB features, green = agree with the estimated pose, red = rejected match,
   gray = unmatched.
 - **Plots:** inliers per frame, position error, processing time per frame.

@@ -4,9 +4,22 @@
 
 [![CI](https://github.com/Adiaharoni55/realtime-visual-slam/actions/workflows/ci.yml/badge.svg)](https://github.com/Adiaharoni55/realtime-visual-slam/actions/workflows/ci.yml)
 
-A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the way a robot vacuum does: a top-down occupancy map of walls, furniture and free floor, with paths planned around obstacles. A deep-learning model (ONNX Runtime in C++) segments people, so tracking ignores them, and furniture, so the map is labeled. Every stage will be shown in [Rerun](https://rerun.io): the camera view with its features, the trajectory against ground truth, loop closures correcting drift, and the map filling in, in recordings that open in a browser. Everything is evaluated against TUM RGB-D ground truth.
+<!-- snap video: drag snap.mp4 into the GitHub editor here (it becomes a user-attachments link). Caption below. -->
+*Loop closure on TUM fr2/desk: back at its start, the camera recognizes the place, and the pose graph pulls the drifted path (blue) onto the ground truth (gray). The error drops from 16 cm to 1.5 cm.*
 
-> **Status: v0.4, occupancy map.** Tracking, bundle adjustment, loop closure and person masking work on TUM RGB-D, and a room becomes a top-down map: floor plane, log-odds occupancy grid, labeled furniture, heights, walls and A\* paths. Within one 5 cm cell, the SLAM map's occupied cells overlap the motion-capture map's with an IoU of 0.91. Next: Rerun visualization (Step 7).
+![The room map of TUM fr1/room in Rerun: obstacles rise to their height, colored by furniture label (red: chairs), walls in teal, an A* path in green for a 14 cm robot, and the narrowest point (magenta ring). Right: the same map from above.](docs/images/fr1_room_map_rerun.png)
+
+**Open the recordings in your browser** (Rerun web viewer, nothing to install):
+
+- [fr2/desk: tracking and the loop-closure snap](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr2_desk.rrd) (40 MB)
+- [fr3/walking_xyz: people masked out, and where tracking fails](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr3_walking.rrd) (14 MB)
+- [fr1/room: the occupancy map with labels, walls, heights and an A\* path](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr1_room_map.rrd) (8 MB)
+
+What to look at in each: [tour of the recordings](docs/tour.md).
+
+A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the way a robot vacuum does: a top-down occupancy map of walls, furniture and free floor, with paths planned around obstacles. A deep-learning model (ONNX Runtime in C++) segments people, so tracking ignores them, and furniture, so the map is labeled. Every stage is shown in [Rerun](https://rerun.io): the camera view with its features, the trajectory against ground truth, loop closures correcting drift, and the finished map, in recordings that open in a browser. Everything is evaluated against TUM RGB-D ground truth.
+
+> **Status: v0.5, visualization.** Tracking, bundle adjustment, loop closure and person masking work on TUM RGB-D, and a room becomes a top-down map: floor plane, log-odds occupancy grid, labeled furniture, heights, walls and A\* paths. Within one 5 cm cell, the SLAM map's occupied cells overlap the motion-capture map's with an IoU of 0.91. Three Rerun recordings show it all in the browser. Next: real-time performance (Step 8).
 
 ## Progress
 
@@ -18,8 +31,8 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 | 4. Backend: bundle adjustment, pose graph, loop closure | ✅ Done (v0.2) |
 | 5. Masking moving objects with a deep-learning model (ONNX Runtime) | ✅ Done (v0.3) |
 | 6. Occupancy map of a room: floor plane, log-odds grid, walls, labeled furniture, A\* paths | ✅ Done (v0.4) |
-| 7. Visualization and demo: Rerun recordings of three sequences, viewable in the browser | Next (v0.5) |
-| 8. Real-time performance: multithreading, profiling, latency table, live streaming to Rerun | Planned (v0.6) |
+| 7. Visualization and demo: Rerun recordings of three sequences, viewable in the browser | ✅ Done (v0.5) |
+| 8. Real-time performance: multithreading, profiling, latency table, live streaming to Rerun | Next (v0.6) |
 | 9. Results: final tables, Docker, design document | Planned (v1.0) |
 
 ## What works today
@@ -38,6 +51,7 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 - **Loop closure:** an ORB vocabulary trained with DBoW2 (own tool, binary format), bag-of-words place recognition, PnP verification, and pose-graph optimization on SE(3).
 - **Loop consistency check:** a verified loop is accepted only if it agrees with odometry within 0.2 m + 10% of the path in between (and a matching rotation limit: 10° + 3° per meter).
 - **Occupancy map:** floor plane (sequential RANSAC), log-odds grid with ray casting, furniture labels from per-frame votes, a height layer, Manhattan walls, A\* paths with robot inflation, and a cell-by-cell comparison of two maps (IoU). See [Occupancy map](#occupancy-map-step-6).
+- **Rerun visualization:** `rtvm_run_vo --viz` (live) or `--rrd` (recording) logs the camera image with keypoint roles and the person mask, the trajectory against ground truth, keyframes, map points, loop edges, per-frame plots and an event log. At each loop closure, a copy of the pose graph is optimized and the correction is animated in the viewer; tracking itself is unchanged (identical trajectories with and without the viewer). `rtvm_export_cloud --rrd` records the room map in 3D. `--viz-light` keeps published recordings under 50 MB (fr2/desk: 288 → 40 MB).
 - **Person masking:** DeepLabV3-MobileNetV3 exported to ONNX (verified against PyTorch: max difference 1.6e-5), run from C++ with ONNX Runtime (~35 ms per image on CPU; Core ML was slower on this setup). Keypoints are not detected inside the dilated person mask.
 
 ## Results
@@ -119,6 +133,20 @@ The reference map is built by the same code from the motion-capture poses, on th
 - Walls assume a right-angled (Manhattan) room. Segments that don't snap to the room's axes are treated as furniture.
 - Leaving people out of the map was only checked on fr1/room, where a person appears briefly. A sequence with people walking through the room is untested.
 
+### Rerun recordings (Step 7)
+
+The three recordings at the top of this page. Each opens in its own layout (a Rerun blueprint is merged into the file): the 3D scene, the camera image, an event log and plots for the SLAM recordings; 3D and 2D map for the room.
+
+| Recording | Frames | Size full → published | What it shows |
+| --- | --- | --- | --- |
+| fr2/desk | 2,965 | 288 → 40 MB | tracking, sparse map, loop-closure snap over the dense desk |
+| fr3/walking_xyz | 827 | 96 → 14 MB | person masking; tracking fails in frames 150–400 |
+| fr1/room (map) | 137 used | 8 MB | labels, heights, walls, A\* path, narrowest point |
+
+Published recordings use `--viz-light`: images every 4th frame at half size (JPEG quality 70), the map re-logged every 20th keyframe, the trajectory in 100-frame segments. Then `rerun rrd optimize` compacts the file. Logging costs under 1 ms per frame.
+
+The live view anchors SLAM to the ground truth at the first frame only, so an early heading error stays visible as an offset of 10–20 cm along the loop; the ATE above is after a best-fit alignment of the whole path. The straight gray segment on the right of fr2/desk is a gap in the motion-capture data.
+
 ### Reproduce
 
 ```bash
@@ -147,6 +175,39 @@ mv trajectory.tum output/trajectory_aligned.tum   # SLAM poses in the ground-tru
     --segment models/deeplabv3_mobilenet.onnx --grid output/map_gt.png \
     --robot-radius 0.14 --path -1.05 0.63 1.4 -0.7 --grid-scale 5 --out output/room_cloud.ply
 ```
+
+Step 7, the Rerun recordings (configure with `-DRTVM_WITH_RERUN=ON`; viewer: `pip install rerun-sdk==0.44.0`, the same version as the C++ SDK):
+
+```bash
+cmake --preset release -DRTVM_WITH_RERUN=ON && cmake --build --preset release
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg1_xyz configs/tum_fr1.yaml --vocab models/orb_vocab.bin --viz   # live
+
+# The dense desk behind the SLAM view, from the motion-capture poses
+./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml \
+    --every 30 --out output/cloud_fr2_desk.ply
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml --ba \
+    --vocab models/orb_vocab.bin --viz-light --cloud output/cloud_fr2_desk.ply --rrd output/fr2_desk.rrd
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg3_walking_xyz configs/tum_fr3.yaml \
+    --vocab models/orb_vocab.bin --mask models/deeplabv3_mobilenet.onnx --viz-light --rrd output/fr3_walking.rrd
+# The room map (same command as the Step 6 image, plus --rrd)
+./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
+    --segment models/deeplabv3_mobilenet.onnx --grid output/map_gt.png \
+    --robot-radius 0.14 --path -1.05 0.63 1.4 -0.7 --grid-scale 5 --out output/room_cloud.ply \
+    --rrd output/fr1_room_map.rrd
+
+# Layouts merged into the files, then compacted
+python scripts/make_blueprint.py           # writes output/blueprints/{slam,map}.rbl
+mkdir -p output/publish
+for pair in fr2_desk:slam fr3_walking:slam fr1_room_map:map; do
+    rec=${pair%%:*}; bp=${pair##*:}
+    rerun rrd merge output/$rec.rrd output/blueprints/$bp.rbl > output/publish/$rec.merged.rrd
+    rerun rrd optimize output/publish/$rec.merged.rrd > output/publish/$rec.rrd
+    rm output/publish/$rec.merged.rrd
+done
+rerun output/publish/fr2_desk.rrd
+```
+
+The browser links point to copies on GitHub Pages ([realtime-visual-slam-demo](https://github.com/Adiaharoni55/realtime-visual-slam-demo)): the web viewer can't load files from GitHub release downloads, which don't allow cross-site requests.
 
 `--start <frame>` skips the first frames (used for the repeated runs).
 
@@ -207,7 +268,7 @@ realtime-visual-slam/
 ├── tests/          # Unit tests and small test fixtures
 ├── configs/        # Camera parameters (YAML)
 ├── scripts/        # Python helpers (model export, plotting, evaluation)
-├── docs/           # Failure analysis and images
+├── docs/           # Failure analysis, tour of the recordings, images
 ├── CMakeLists.txt
 ├── CMakePresets.json
 └── vcpkg.json      # Dependencies
