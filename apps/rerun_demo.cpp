@@ -4,14 +4,15 @@
 // --random:   log N random points instead of a PLY, to test the setup.
 // --save:     write a recording file instead of opening the viewer; open it with `rerun <file.rrd>`.
 #include <cstdint>
-#include <fstream>
+#include <exception>
 #include <iostream>
 #include <random>
-#include <sstream>
 #include <string>
 #include <vector>
 
 #include <rerun.hpp>
+
+#include "ply_reader.hpp"
 
 namespace {
 
@@ -38,54 +39,15 @@ Cloud random_cloud(int n) {
     return cloud;
 }
 
-// Reads an ASCII PLY whose vertices are "x y z r g b" (what rtvm_export_cloud writes).
-// Returns false if the file can't be opened or isn't in that format.
-bool load_ply(const std::string& path, Cloud& cloud) {
-    std::ifstream in(path);
-    if (!in) {
-        std::cerr << "Cannot open " << path << "\n";
-        return false;
-    }
-
-    // Header: find the point count, stop at end_header.
-    std::string line;
-    long count = -1;
-    if (!std::getline(in, line) || line != "ply") {
-        std::cerr << path << " is not a PLY file\n";
-        return false;
-    }
-    while (std::getline(in, line) && line != "end_header") {
-        std::istringstream words(line);
-        std::string word, element;
-        words >> word;
-        if (word == "format" && line.find("ascii") == std::string::npos) {
-            std::cerr << path << ": only ASCII PLY is supported\n";
-            return false;
-        }
-        if (word == "element" && (words >> element) && element == "vertex") {
-            words >> count;
-        }
-    }
-    if (count < 0) {
-        std::cerr << path << ": no 'element vertex' line in the header\n";
-        return false;
-    }
-
-    cloud.points.reserve(count);
-    cloud.colors.reserve(count);
-    float x, y, z;
-    int r, g, b;  // read as int: reading into uint8_t would take one character, not a number
-    for (long i = 0; i < count && (in >> x >> y >> z >> r >> g >> b); ++i) {
-        cloud.points.emplace_back(x, y, z);
-        cloud.colors.emplace_back(static_cast<uint8_t>(r), static_cast<uint8_t>(g),
-                                  static_cast<uint8_t>(b));
-    }
-    if (static_cast<long>(cloud.points.size()) != count) {
-        std::cerr << path << ": header says " << count << " points, read "
-                  << cloud.points.size() << "\n";
-        return false;
-    }
-    return true;
+// The PLY from rtvm_export_cloud, as Rerun points and colors.
+Cloud ply_cloud(const std::string& path) {
+    const rtvm::ColoredCloud ply = rtvm::readPly(path);
+    Cloud cloud;
+    cloud.points.reserve(ply.points.size());
+    cloud.colors.reserve(ply.colors.size());
+    for (const auto& p : ply.points) cloud.points.emplace_back(p.x(), p.y(), p.z());
+    for (const auto& c : ply.colors) cloud.colors.emplace_back(c[0], c[1], c[2]);
+    return cloud;
 }
 
 }  // namespace
@@ -112,8 +74,13 @@ int main(int argc, char** argv) {
     Cloud cloud;
     if (random_n > 0) {
         cloud = random_cloud(random_n);
-    } else if (!load_ply(ply_path, cloud)) {
-        return 1;
+    } else {
+        try {
+            cloud = ply_cloud(ply_path);
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << '\n';
+            return 1;
+        }
     }
 
     const auto rec = rerun::RecordingStream("rtvm");
