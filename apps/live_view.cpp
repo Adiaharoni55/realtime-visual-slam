@@ -13,11 +13,10 @@ namespace rtvm {
 namespace {
 
 // The map shown: only points seen by at least this many keyframes (a point seen once is just
-// one depth reading; BA works with the others). Re-logged every few keyframes and at every
-// snap: BA moves points by millimeters in between, and the whole map each time is big
-// (fr2/desk: ~70,000 points).
+// one depth reading; BA works with the others). How often it's re-logged: VizSettings (BA
+// moves points by millimeters in between, and the whole map each time is big: fr2/desk
+// ~70,000 points).
 constexpr int kMapMinObservations = 2;
-constexpr int kMapEveryKeyframes = 5;
 
 // A correction that moves keyframes by at least this much (meters) is animated over this many
 // playback ticks (about 2/3 s at 30 FPS), so the viewer shows the path sliding into place.
@@ -60,8 +59,9 @@ std::array<std::uint8_t, 3> colorAt(const cv::Mat& bgr, const cv::Point2f& pixel
 }  // namespace
 
 LiveView::LiveView(const PinholeCamera& camera, const std::string& rrd_path,
-                   const std::vector<Frame>& frames, const std::string& cloud_path)
-    : viz_(camera, rrd_path) {
+                   const std::vector<Frame>& frames, const std::string& cloud_path,
+                   const VizSettings& settings)
+    : settings_(settings), viz_(camera, rrd_path, settings) {
     std::vector<Eigen::Vector3d> truth;
     for (const Frame& f : frames) {
         if (f.ground_truth) truth.push_back(f.ground_truth->translation());
@@ -118,6 +118,8 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
 
     viz_.setFrame(index, frame.timestamp);
     viz_.setStep(step_++);
+    const bool image_due = shown_ % settings_.image_every == 0;
+    ++shown_;
     last_pose_ = pose;
     last_index_ = index;
     last_timestamp_ = frame.timestamp;
@@ -137,7 +139,7 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
         PoseGraph optimized = vo.graph();
         optimized.refreshChainEdges();
         optimized.optimize();
-        snap(vo, optimized, vo.graph(), pose, frame.ground_truth);   // incl. this frame
+        snap(vo, optimized, vo.graph(), pose, frame.ground_truth, false);   // incl. this frame
         if (frame.ground_truth) {
             viz_.logEvent("Snap: this frame's error " +
                           std::to_string(static_cast<int>(std::lround(error_before))) + " -> " +
@@ -147,13 +149,18 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
     } else {
         shown_path_.push_back((T_world_vo_ * live_correction_ * pose).translation());
         viz_.logTrajectory(shown_path_);
-        if (s.new_keyframe) logBackEnd(vo, vo.graph(), vo.keyframes() % kMapEveryKeyframes == 0);
+        if (s.new_keyframe) {
+            logBackEnd(vo, vo.graph(), vo.keyframes() % settings_.map_every_keyframes == 0);
+        }
     }
 
     const Pose T_wc = T_world_vo_ * live_correction_ * pose;
-    viz_.logFrame(color, T_wc);
-    viz_.logKeypoints(vo.lastKeypoints());
-    if (!person_mask.empty()) viz_.logPersonMask(person_mask);
+    viz_.logCameraPose(T_wc);   // every frame: the frustum moves smoothly
+    if (image_due) {
+        viz_.logImage(color);
+        viz_.logKeypoints(vo.lastKeypoints());
+        if (!person_mask.empty()) viz_.logPersonMask(person_mask);
+    }
 
     viz_.logScalar("inliers", s.inliers);
     viz_.logScalar("frame_ms", frame_ms);
@@ -190,7 +197,7 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
 
 void LiveView::snap(const VisualOdometry& vo, const PoseGraph& optimized,
                     const PoseGraph& reference, const Pose& pose,
-                    const std::optional<Pose>& truth) {
+                    const std::optional<Pose>& truth, bool always_map) {
     // Per keyframe: the change optimizing made (VO frame), applied to the reference pose.
     // moved: how far keyframes jump in the view (from where they were shown until now).
     const std::vector<Pose> old_correction = correction_;
@@ -220,6 +227,7 @@ void LiveView::snap(const VisualOdometry& vo, const PoseGraph& optimized,
     // Step from old to new: one step for a small correction, kAnimationSteps for a large one,
     // eased in and out (smoothstep) so the path starts and stops gently.
     const int steps = moved >= kAnimateMinMove ? kAnimationSteps : 1;
+    const bool with_map = always_map || moved >= settings_.map_snap_min_move;
     for (int i = 1; i <= steps; ++i) {
         if (i > 1) viz_.setStep(step_++);
         const double x = static_cast<double>(i) / steps;
@@ -231,8 +239,9 @@ void LiveView::snap(const VisualOdometry& vo, const PoseGraph& optimized,
         for (std::size_t f = 0; f < path.size(); ++f) {
             path[f] = (1.0 - t) * old_path[f] + t * new_path[f];
         }
-        viz_.logTrajectory(path);
-        logBackEnd(vo, reference, true);
+        viz_.logTrajectory(path, true);
+        logBackEnd(vo, reference,
+                   with_map && (i % settings_.animation_map_every == 0 || i == steps));
         const Pose T_wc = T_world_vo_ * interpolate(old_live, new_live, t) * pose;
         viz_.logCameraPose(T_wc);
         if (truth) {
@@ -281,7 +290,7 @@ void LiveView::showFinalCorrection(const VisualOdometry& vo, const PoseGraph& be
     viz_.setStep(step_++);
     // Corrections relative to the graph before the final optimization; they replace the
     // earlier previews.
-    snap(vo, vo.graph(), before, last_pose_, last_truth_);
+    snap(vo, vo.graph(), before, last_pose_, last_truth_, true);
 }
 
 }  // namespace rtvm

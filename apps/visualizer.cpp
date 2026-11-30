@@ -1,10 +1,12 @@
 #include "visualizer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <utility>
 
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #include <rerun.hpp>
 
 namespace rtvm {
@@ -28,12 +30,20 @@ struct Visualizer::Impl {
     PinholeCamera camera;
     bool pinhole_logged = false;   // the pinhole needs the image size, known at the first frame
     bool mask_classes_logged = false;
+    std::size_t trajectory_points = 0;   // path length at the last logTrajectory()
 
-    explicit Impl(const PinholeCamera& cam) : camera(cam) {}
+    double image_scale;
+    int jpeg_quality;
+
+    // camera: already scaled to the logged image size.
+    Impl(const PinholeCamera& cam, double scale, int quality)
+        : camera(cam), image_scale(scale), jpeg_quality(quality) {}
 };
 
-Visualizer::Visualizer(const PinholeCamera& camera, const std::string& rrd_path)
-    : impl_(std::make_unique<Impl>(camera)) {
+Visualizer::Visualizer(const PinholeCamera& camera, const std::string& rrd_path,
+                       const VizSettings& settings)
+    : impl_(std::make_unique<Impl>(camera.scaled(settings.image_scale), settings.image_scale,
+                                   settings.jpeg_quality)) {
     if (rrd_path.empty()) {
         impl_->rec.spawn().exit_on_failure();
     } else {
@@ -72,8 +82,18 @@ void Visualizer::logCameraPose(const Pose& T_wc) {
 }
 
 void Visualizer::logFrame(const cv::Mat& bgr, const Pose& T_wc) {
-    auto& rec = impl_->rec;
     logCameraPose(T_wc);
+    logImage(bgr);
+}
+
+void Visualizer::logImage(const cv::Mat& full_bgr) {
+    auto& rec = impl_->rec;
+    // Downscale with area averaging (smooth, no aliasing). The pinhole was scaled to match.
+    cv::Mat bgr = full_bgr;
+    if (impl_->image_scale != 1.0) {
+        cv::resize(full_bgr, bgr, cv::Size(), impl_->image_scale, impl_->image_scale,
+                   cv::INTER_AREA);
+    }
 
     if (!impl_->pinhole_logged) {
         // K in column-major order: [fx 0 0 | 0 fy 0 | cx cy 1]. camera_xyz = RDF: OpenCV's
@@ -94,16 +114,31 @@ void Visualizer::logFrame(const cv::Mat& bgr, const Pose& T_wc) {
     // JPEG instead of raw pixels: ~50 KB per frame instead of ~900 KB. The viewer decodes it
     // (JPEG keeps the channel order right: imencode expects BGR, the viewer shows RGB).
     std::vector<std::uint8_t> jpeg;
-    cv::imencode(".jpg", bgr, jpeg, {cv::IMWRITE_JPEG_QUALITY, 85});
+    cv::imencode(".jpg", bgr, jpeg, {cv::IMWRITE_JPEG_QUALITY, impl_->jpeg_quality});
     rec.log("world/camera/image",
             rerun::EncodedImage::from_bytes(std::move(jpeg), rerun::components::MediaType::jpeg()));
 }
 
-void Visualizer::logTrajectory(const std::vector<Eigen::Vector3d>& positions) {
-    impl_->rec.log("world/trajectory",
-                   rerun::LineStrips3D(rerun::components::LineStrip3D(toRerun(positions)))
-                       .with_colors(rerun::Color(40, 110, 255))
-                       .with_radii(0.005f));
+void Visualizer::logTrajectory(const std::vector<Eigen::Vector3d>& positions, bool all_segments) {
+    // Segment k: points k*S .. (k+1)*S, so neighbors share an end point and the line is joined.
+    // Re-logging the whole path each frame would cost O(frames^2) bytes (fr2/desk: ~10 MB).
+    constexpr std::size_t S = 100;
+    const std::size_t n = positions.size();
+    if (n < 2) return;
+    const std::size_t last = (n - 2) / S;   // the segment holding the newest point
+    std::size_t first = 0;                  // the first segment that changed
+    if (!all_segments && impl_->trajectory_points >= 2) {
+        first = std::min(last, (impl_->trajectory_points - 2) / S);
+    }
+    for (std::size_t k = first; k <= last; ++k) {
+        const std::vector<Eigen::Vector3d> segment(positions.begin() + k * S,
+                                                   positions.begin() + std::min(n, (k + 1) * S + 1));
+        impl_->rec.log("world/trajectory/" + std::to_string(k),
+                       rerun::LineStrips3D(rerun::components::LineStrip3D(toRerun(segment)))
+                           .with_colors(rerun::Color(40, 110, 255))
+                           .with_radii(0.005f));
+    }
+    impl_->trajectory_points = n;
 }
 
 void Visualizer::logGroundTruth(const std::vector<Eigen::Vector3d>& positions) {
@@ -129,7 +164,8 @@ void Visualizer::logCloud(const std::vector<Eigen::Vector3f>& points,
 
 namespace rtvm {
 
-void Visualizer::logKeypoints(const FrameKeypoints& keypoints) {
+void Visualizer::logKeypoints(const FrameKeypoints& full_keypoints) {
+    const FrameKeypoints keypoints = scaled(full_keypoints, impl_->image_scale);
     std::vector<rerun::Position2D> positions;
     std::vector<rerun::Color> colors;
     positions.reserve(keypoints.pixels.size());
@@ -142,12 +178,20 @@ void Visualizer::logKeypoints(const FrameKeypoints& keypoints) {
             case KeypointRole::Unmatched: colors.emplace_back(170, 170, 170); break;
         }
     }
-    // Radius in pixels: points under a pinhole live in the image's 2D space.
+    // Radius in pixels: points under a pinhole live in the image's 2D space. Scaled with the
+    // image, so the dots look the same size on a half-size image.
+    const float radius = 2.5f * static_cast<float>(impl_->image_scale);
     impl_->rec.log("world/camera/image/keypoints",
-                   rerun::Points2D(positions).with_colors(colors).with_radii({2.5f}));
+                   rerun::Points2D(positions).with_colors(colors).with_radii({radius}));
 }
 
-void Visualizer::logPersonMask(const cv::Mat& mask) {
+void Visualizer::logPersonMask(const cv::Mat& full_mask) {
+    // Nearest neighbor: a pixel keeps one class id instead of a blend of two.
+    cv::Mat mask = full_mask;
+    if (impl_->image_scale != 1.0) {
+        cv::resize(full_mask, mask, cv::Size(), impl_->image_scale, impl_->image_scale,
+                   cv::INTER_NEAREST);
+    }
     constexpr std::uint8_t kPersonClass = 15;   // Pascal VOC id, as the segmenter uses
     if (!impl_->mask_classes_logged) {
         // Class id -> name and color. Background must be listed too (fully transparent),

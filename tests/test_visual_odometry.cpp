@@ -129,3 +129,18 @@ TEST(VisualOdometryKeypointsTest, MapPointsAndTrajectoryFromGraphCopy) {
     }
     EXPECT_THROW(vo.trajectory(rtvm::PoseGraph()), std::invalid_argument);
 }
+
+// Keypoints for a half-size image: coordinates halved, roles unchanged.
+TEST(VisualOdometryKeypointsTest, ScaledKeypointsAreHalved) {
+    rtvm::FrameKeypoints keypoints;
+    keypoints.pixels = {{100.0f, 50.0f}, {639.0f, 479.0f}};
+    keypoints.roles = {rtvm::KeypointRole::Inlier, rtvm::KeypointRole::Outlier};
+
+    const rtvm::FrameKeypoints half = rtvm::scaled(keypoints, 0.5);
+    ASSERT_EQ(half.pixels.size(), 2u);
+    EXPECT_FLOAT_EQ(half.pixels[0].x, 50.0f);
+    EXPECT_FLOAT_EQ(half.pixels[0].y, 25.0f);
+    EXPECT_FLOAT_EQ(half.pixels[1].x, 319.5f);
+    EXPECT_FLOAT_EQ(half.pixels[1].y, 239.5f);
+    EXPECT_EQ(half.roles, keypoints.roles);
+}

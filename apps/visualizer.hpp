@@ -16,6 +16,22 @@
 
 namespace rtvm {
 
+// How much to log: full() for a live session, light() for recordings to publish.
+// Measured recording sizes: fr2/desk 288 MB full, 48 MB light; fr3/walking_xyz 96 MB full,
+// 22 MB light. All size-related constants live here.
+struct VizSettings {
+    int image_every = 1;              // log the image (and keypoints, mask) every N-th frame
+    double image_scale = 1.0;         // resize images by this (0.5: 640x480 -> 320x240)
+    int jpeg_quality = 85;
+    int map_every_keyframes = 5;      // re-log the map every N-th keyframe
+    double map_snap_min_move = 0.0;   // at a snap, re-log the map only if keyframes move this
+                                      // far (meters); smaller corrections move only keyframes
+    int animation_map_every = 1;      // during a snap animation, the map every N-th step
+
+    static VizSettings full() { return {}; }
+    static VizSettings light() { return {4, 0.5, 70, 20, 0.05, 2}; }
+};
+
 // Logs the SLAM state to the Rerun viewer, frame by frame. Rerun stays inside the .cpp, so
 // only programs built with RTVM_WITH_RERUN need its headers.
 //
@@ -25,7 +41,7 @@ namespace rtvm {
 //   world/camera/image     pinhole + image: drawn as a frustum in the 3D view
 //     .../keypoints        this frame's keypoints: inliers green, outliers red, unmatched gray
 //     .../mask             the person mask (only with --mask), drawn over the image
-//   world/trajectory       estimated camera path (blue), corrected at each loop closure
+//   world/trajectory/<k>   estimated camera path (blue), in segments, corrected at each loop
 //   world/trajectory_before  the path before the last correction (faded blue)
 //   world/keyframes        keyframe positions (points) and viewing directions (arrows)
 //   world/map              3D map points, colored by the pixel that first saw them
@@ -38,7 +54,9 @@ class Visualizer {
 public:
     // rrd_path empty: open the viewer (the `rerun` command must be on PATH).
     // Otherwise: write a recording to that file, to open later with `rerun <file>`.
-    explicit Visualizer(const PinholeCamera& camera, const std::string& rrd_path = "");
+    // Uses settings.image_scale and jpeg_quality for images, the pinhole, keypoints and mask.
+    Visualizer(const PinholeCamera& camera, const std::string& rrd_path,
+               const VizSettings& settings = VizSettings::full());
     ~Visualizer();
 
     // Sets the time for everything logged next: frame index and TUM timestamp (seconds).
@@ -54,8 +72,13 @@ public:
     // The camera pose (camera-to-world) and its image (BGR, as OpenCV loads it).
     void logFrame(const cv::Mat& bgr, const Pose& T_wc);
 
-    // The estimated path so far (world positions), as a blue line.
-    void logTrajectory(const std::vector<Eigen::Vector3d>& positions);
+    // Only the image (BGR, full size: resized here if image_scale != 1).
+    void logImage(const cv::Mat& bgr);
+
+    // The estimated path so far (world positions), as a blue line. Logged in segments of
+    // 100 frames (world/trajectory/<k>), so a growing path only re-sends its
+    // newest segment. all_segments: re-send every segment (after a correction moved them all).
+    void logTrajectory(const std::vector<Eigen::Vector3d>& positions, bool all_segments = false);
 
     // The true path, as a gray line. Static: shown at every time, log it once.
     void logGroundTruth(const std::vector<Eigen::Vector3d>& positions);
@@ -78,11 +101,12 @@ public:
     // All accepted loops so far, one yellow line per loop (the two keyframes' positions).
     void logLoops(const std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>>& loops);
 
-    // The keypoints on the image (raw pixel coordinates), colored by role.
+    // The keypoints on the image (raw pixel coordinates of the full-size image; scaled here),
+    // colored by role.
     void logKeypoints(const FrameKeypoints& keypoints);
 
-    // The pixels left out of tracking (CV_8U, non-zero = masked person), drawn translucent
-    // over the image.
+    // The pixels left out of tracking (CV_8U, full size, non-zero = masked person), drawn
+    // translucent over the image.
     void logPersonMask(const cv::Mat& mask);
 
     // One value of a time series, under plots/<name>.

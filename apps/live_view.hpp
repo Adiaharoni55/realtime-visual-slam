@@ -30,9 +30,10 @@ namespace rtvm {
 class LiveView {
 public:
     // rrd_path empty: open the viewer; otherwise save to that file. cloud_path (optional): a
-    // PLY in the world frame, shown as a backdrop.
+    // PLY in the world frame, shown as a backdrop. settings: how much to log (VizSettings).
     LiveView(const PinholeCamera& camera, const std::string& rrd_path,
-             const std::vector<Frame>& frames, const std::string& cloud_path);
+             const std::vector<Frame>& frames, const std::string& cloud_path,
+             const VizSettings& settings = VizSettings::full());
 
     // After vo.track() on a frame. index: frame number shown on the timeline. color: BGR image.
     // person_mask: the masked pixels (empty without --mask). frame_ms: masking + tracking time.
@@ -48,9 +49,10 @@ public:
 private:
     // Show a correction: optimized vs reference are the same graph before/after optimizing.
     // A large correction is animated over extra "playback" ticks. pose: the current frame's
-    // VO pose; truth: its true pose (for the error plot), if known.
+    // VO pose; truth: its true pose (for the error plot), if known. always_map: re-log the
+    // map even for a small correction (the final one).
     void snap(const VisualOdometry& vo, const PoseGraph& optimized, const PoseGraph& reference,
-              const Pose& pose, const std::optional<Pose>& truth);
+              const Pose& pose, const std::optional<Pose>& truth, bool always_map);
 
     // Keyframes and loop lines (and the map points, if with_map), with the current corrections.
     // graph: the keyframe poses the corrections apply to: vo.graph() during the run, the graph
@@ -60,7 +62,9 @@ private:
     // Shown world pose of keyframe k: world <- correction <- the graph's pose.
     Pose shownKeyframe(const PoseGraph& graph, int k) const;
 
+    VizSettings settings_;
     Visualizer viz_;
+    std::size_t shown_ = 0;                    // frames shown so far (for the every-N rules)
     Pose T_world_vo_ = Pose::Identity();       // VO's frame (first camera) -> world
     bool anchored_ = false;                    // T_world_vo_ known yet?
     std::size_t first_shown_ = 0;              // VO frame number of the first shown frame

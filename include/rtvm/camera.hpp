@@ -23,6 +23,11 @@ struct PinholeCamera {
 
     // Pixel (u, v) + depth Z -> 3D point (X, Y, Z).
     Eigen::Vector3d backproject(const Eigen::Vector2d& pixel, double depth) const;
+
+    // The same camera for an image resized by `scale` (e.g. 0.5 for half size): fx, fy, cx, cy
+    // multiplied by scale. Distortion is unchanged (it acts on normalized coordinates).
+    // Throws std::invalid_argument if scale is not positive.
+    PinholeCamera scaled(double scale) const;
 };
 
 // Read fx, fy, cx, cy from a YAML file. Throws if the file or a value is missing.

@@ -71,6 +71,9 @@ struct FrameKeypoints {
     std::vector<KeypointRole> roles;   // one per pixel
 };
 
+// The same keypoints in an image resized by `scale`: pixel coordinates multiplied by scale.
+FrameKeypoints scaled(const FrameKeypoints& keypoints, double scale);
+
 // A map point, for visualization: where it is and where it was first seen.
 struct MapPointView {
     Eigen::Vector3d position;   // world coordinates (VO frame: first camera = origin)

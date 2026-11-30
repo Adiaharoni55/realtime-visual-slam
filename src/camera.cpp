@@ -15,6 +15,11 @@ PinholeCamera::PinholeCamera(double fx_in, double fy_in, double cx_in, double cy
 }
 
 // 3D point (X, Y, Z) -> pixel (u, v). Z must be > 0.
+PinholeCamera PinholeCamera::scaled(double scale) const {
+    if (scale <= 0) throw std::invalid_argument("PinholeCamera::scaled: scale must be > 0");
+    return PinholeCamera(fx * scale, fy * scale, cx * scale, cy * scale, distortion);
+}
+
 Eigen::Vector2d PinholeCamera::project(const Eigen::Vector3d& point) const{
     if (point.z() <= 0){
         throw std::invalid_argument("project: point must be in front of the camera (Z > 0)");

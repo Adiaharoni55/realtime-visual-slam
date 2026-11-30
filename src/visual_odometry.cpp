@@ -221,6 +221,12 @@ Pose VisualOdometry::track(const cv::Mat& gray, const cv::Mat& depth, const cv::
     return pose_;
 }
 
+FrameKeypoints scaled(const FrameKeypoints& keypoints, double scale) {
+    FrameKeypoints result = keypoints;
+    for (cv::Point2f& p : result.pixels) p *= static_cast<float>(scale);
+    return result;
+}
+
 std::vector<MapPointView> VisualOdometry::mapPoints() const {
     std::vector<MapPointView> view;
     view.reserve(map_points_.size());

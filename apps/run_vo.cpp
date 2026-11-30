@@ -27,20 +27,22 @@ void printUsage(const char* program) {
               << " <TUM folder> <camera yaml>"
               << " [max_translation_m] [max_rotation_deg] [min_inliers]"
               << " [--vocab <file>] [--ba]"
-              << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>]\n";
+              << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>] [--viz-light]\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     // Split the arguments: "--vocab <file>", "--mask <file>", "--start <frame>", "--rrd <file>",
-    // "--cloud <file>", "--ba" and "--viz" are named (anywhere), all others are positional, in order.
+    // "--cloud <file>", "--ba", "--viz" and "--viz-light" are named (anywhere), all others are positional, in order.
     std::vector<std::string> positional;
     std::string vocab_path;   // empty = no loop detection
     std::string mask_path;    // empty = no masking
     bool local_ba = false;    // --ba: local bundle adjustment after each keyframe
     int start_frame = 0;      // --start: skip the frames before this one (for repeated runs)
     bool viz = false;         // --viz: show the run live in the Rerun viewer
+    bool viz_light = false;   // --viz-light: log less (smaller images, fewer map updates), for
+                              // recordings to publish
     std::string rrd_path;     // --rrd: save the run as a Rerun recording instead
     std::string cloud_path;   // --cloud: with --viz/--rrd, show this PLY (world frame) as backdrop
     for (int i = 1; i < argc; ++i) {
@@ -79,6 +81,8 @@ int main(int argc, char** argv) {
             local_ba = true;          // a flag: no value follows
         } else if (arg == "--viz") {
             viz = true;
+        } else if (arg == "--viz-light") {
+            viz_light = true;
         } else {
             positional.push_back(arg);
         }
@@ -103,8 +107,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 #ifndef RTVM_WITH_RERUN
-    if (viz || !rrd_path.empty() || !cloud_path.empty()) {
-        std::cerr << "--viz / --rrd / --cloud: built without Rerun (configure with -DRTVM_WITH_RERUN=ON)\n";
+    if (viz || viz_light || !rrd_path.empty() || !cloud_path.empty()) {
+        std::cerr << "--viz / --rrd / --cloud / --viz-light: built without Rerun "
+                     "(configure with -DRTVM_WITH_RERUN=ON)\n";
         return 1;
     }
 #endif
@@ -170,7 +175,9 @@ int main(int argc, char** argv) {
         if (!rrd_path.empty()) {
             std::cout << "Saving Rerun recording to " << rrd_path << '\n';
         }
-        live_view = std::make_unique<rtvm::LiveView>(camera, rrd_path, frames, cloud_path);
+        live_view = std::make_unique<rtvm::LiveView>(
+            camera, rrd_path, frames, cloud_path,
+            viz_light ? rtvm::VizSettings::light() : rtvm::VizSettings::full());
     }
 #endif
 
@@ -204,8 +211,10 @@ int main(int argc, char** argv) {
             masked = 1.0 - static_cast<double>(cv::countNonZero(static_mask)) / static_mask.total();
         }
         rtvm::Pose pose = vo.track(gray, depth, static_mask);
-        const double frame_ms = std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - frame_start).count();
+        // Only the viewer uses it (unused in builds without Rerun).
+        [[maybe_unused]] const double frame_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                      frame_start).count();
 
         const auto& s = vo.lastStats();
         double timestamp = frames[i].timestamp;

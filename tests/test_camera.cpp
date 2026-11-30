@@ -59,3 +59,22 @@ TEST(PinholeCameraTest, LoadFromMissingFileThrows) {
     std::string path = std::string(RTVM_CONFIG_DIR) + "/no_such_file.yaml";
     EXPECT_ANY_THROW(rtvm::loadCameraFromYaml(path));
 }
+
+// Half-size image: intrinsics halved, and a 3D point lands at half its original pixel.
+TEST(PinholeCameraTest, ScaledCameraHalvesPixels) {
+    const rtvm::PinholeCamera cam(525.0, 520.0, 319.5, 239.5, {0.1, -0.2, 0.0, 0.0, 0.0});
+    const rtvm::PinholeCamera half = cam.scaled(0.5);
+    EXPECT_DOUBLE_EQ(half.fx, 262.5);
+    EXPECT_DOUBLE_EQ(half.fy, 260.0);
+    EXPECT_DOUBLE_EQ(half.cx, 159.75);
+    EXPECT_DOUBLE_EQ(half.cy, 119.75);
+    EXPECT_EQ(half.distortion, cam.distortion);
+
+    const Eigen::Vector3d point(0.3, -0.2, 1.7);
+    const Eigen::Vector2d full_pixel = cam.project(point);
+    const Eigen::Vector2d half_pixel = half.project(point);
+    EXPECT_NEAR(half_pixel.x(), 0.5 * full_pixel.x(), 1e-9);
+    EXPECT_NEAR(half_pixel.y(), 0.5 * full_pixel.y(), 1e-9);
+
+    EXPECT_THROW(cam.scaled(0.0), std::invalid_argument);
+}
