@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Core>
@@ -24,7 +25,11 @@ namespace rtvm {
 //   world/camera/image     pinhole + image: drawn as a frustum in the 3D view
 //     .../keypoints        this frame's keypoints: inliers green, outliers red, unmatched gray
 //     .../mask             the person mask (only with --mask), drawn over the image
-//   world/trajectory       estimated camera path (blue)
+//   world/trajectory       estimated camera path (blue), corrected at each loop closure
+//   world/trajectory_before  the path before the last correction (faded blue)
+//   world/keyframes        keyframe positions (points) and viewing directions (arrows)
+//   world/map              3D map points, colored by the pixel that first saw them
+//   world/loops            accepted loop closures: a yellow line between the two keyframes
 //   world/ground_truth     true camera path (gray), logged once
 //   world/cloud            colored point cloud of the scene (optional), logged once
 //   plots/<name>           one value per frame, as a time series (e.g. plots/inliers)
@@ -39,6 +44,13 @@ public:
     // Sets the time for everything logged next: frame index and TUM timestamp (seconds).
     void setFrame(int index, double timestamp);
 
+    // Sets the "playback" timeline: one tick per frame, plus extra ticks for animations
+    // (e.g. a loop-closure correction) that would otherwise happen within one frame.
+    void setStep(std::int64_t step);
+
+    // Only the camera pose (camera-to-world), e.g. while animating a correction.
+    void logCameraPose(const Pose& T_wc);
+
     // The camera pose (camera-to-world) and its image (BGR, as OpenCV loads it).
     void logFrame(const cv::Mat& bgr, const Pose& T_wc);
 
@@ -52,6 +64,19 @@ public:
     // world/cloud. Static, like the ground truth: a fixed backdrop for the camera.
     void logCloud(const std::vector<Eigen::Vector3f>& points,
                   const std::vector<std::array<std::uint8_t, 3>>& colors);
+
+    // The uncorrected path, faded, next to the corrected one ("before" and "after").
+    void logTrajectoryBefore(const std::vector<Eigen::Vector3d>& positions);
+
+    // All keyframes: positions as points, viewing directions (camera z axis) as short arrows.
+    void logKeyframes(const std::vector<Pose>& T_wk);
+
+    // The whole current map (re-log it after changes: bundle adjustment moves points).
+    void logMap(const std::vector<Eigen::Vector3d>& points,
+                const std::vector<std::array<std::uint8_t, 3>>& colors);
+
+    // All accepted loops so far, one yellow line per loop (the two keyframes' positions).
+    void logLoops(const std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>>& loops);
 
     // The keypoints on the image (raw pixel coordinates), colored by role.
     void logKeypoints(const FrameKeypoints& keypoints);

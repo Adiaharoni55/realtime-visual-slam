@@ -50,9 +50,11 @@ void Visualizer::setFrame(int index, double timestamp) {
     impl_->rec.set_time_timestamp_secs_since_epoch("time", timestamp);   // TUM: Unix time
 }
 
-void Visualizer::logFrame(const cv::Mat& bgr, const Pose& T_wc) {
-    auto& rec = impl_->rec;
+void Visualizer::setStep(std::int64_t step) {
+    impl_->rec.set_time_sequence("playback", step);
+}
 
+void Visualizer::logCameraPose(const Pose& T_wc) {
     // Rerun matrices are column-major: the three columns of R, one after the other.
     const Eigen::Matrix3d R = T_wc.rotation();
     const Eigen::Vector3d t = T_wc.translation();
@@ -62,10 +64,16 @@ void Visualizer::logFrame(const cv::Mat& bgr, const Pose& T_wc) {
             columns[3 * c + r] = static_cast<float>(R(r, c));
         }
     }
-    rec.log("world/camera",
-            rerun::Transform3D::from_translation_mat3x3(
-                {static_cast<float>(t.x()), static_cast<float>(t.y()), static_cast<float>(t.z())},
-                rerun::components::TransformMat3x3(columns)));
+    impl_->rec.log("world/camera",
+                   rerun::Transform3D::from_translation_mat3x3(
+                       {static_cast<float>(t.x()), static_cast<float>(t.y()),
+                        static_cast<float>(t.z())},
+                       rerun::components::TransformMat3x3(columns)));
+}
+
+void Visualizer::logFrame(const cv::Mat& bgr, const Pose& T_wc) {
+    auto& rec = impl_->rec;
+    logCameraPose(T_wc);
 
     if (!impl_->pinhole_logged) {
         // K in column-major order: [fx 0 0 | 0 fy 0 | cx cy 1]. camera_xyz = RDF: OpenCV's
@@ -170,6 +178,62 @@ void Visualizer::logEvent(const std::string& text, Level level) {
                                             : level == Level::Warning ? rerun::TextLogLevel::Warning
                                                                       : rerun::TextLogLevel::Info;
     impl_->rec.log("events", rerun::TextLog(text).with_level(rerun_level));
+}
+
+void Visualizer::logTrajectoryBefore(const std::vector<Eigen::Vector3d>& positions) {
+    impl_->rec.log("world/trajectory_before",
+                   rerun::LineStrips3D(rerun::components::LineStrip3D(toRerun(positions)))
+                       .with_colors(rerun::Color(150, 180, 235))   // a light, faded blue
+                       .with_radii(0.003f));
+}
+
+void Visualizer::logKeyframes(const std::vector<Pose>& T_wk) {
+    constexpr double kArrowLength = 0.08;   // meters
+    std::vector<rerun::Position3D> positions;
+    std::vector<rerun::Vector3D> directions;
+    positions.reserve(T_wk.size());
+    directions.reserve(T_wk.size());
+    for (const Pose& T : T_wk) {
+        const Eigen::Vector3d p = T.translation();
+        const Eigen::Vector3d d = kArrowLength * T.rotation().col(2);   // camera z: viewing direction
+        positions.emplace_back(static_cast<float>(p.x()), static_cast<float>(p.y()),
+                               static_cast<float>(p.z()));
+        directions.emplace_back(static_cast<float>(d.x()), static_cast<float>(d.y()),
+                                static_cast<float>(d.z()));
+    }
+    const rerun::Color color(255, 140, 0);   // orange
+    impl_->rec.log("world/keyframes",
+                   rerun::Points3D(positions).with_colors(color).with_radii({0.008f}));
+    impl_->rec.log("world/keyframes/directions",
+                   rerun::Arrows3D::from_vectors(directions)
+                       .with_origins(positions)
+                       .with_colors(color)
+                       .with_radii({0.002f}));
+}
+
+void Visualizer::logMap(const std::vector<Eigen::Vector3d>& points,
+                        const std::vector<std::array<std::uint8_t, 3>>& colors) {
+    std::vector<rerun::Position3D> positions;
+    std::vector<rerun::Color> rgb;
+    positions.reserve(points.size());
+    rgb.reserve(colors.size());
+    for (const Eigen::Vector3d& p : points) {
+        positions.emplace_back(static_cast<float>(p.x()), static_cast<float>(p.y()),
+                               static_cast<float>(p.z()));
+    }
+    for (const auto& c : colors) rgb.emplace_back(c[0], c[1], c[2]);
+    impl_->rec.log("world/map", rerun::Points3D(positions).with_colors(rgb).with_radii({0.004f}));
+}
+
+void Visualizer::logLoops(const std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>>& loops) {
+    std::vector<rerun::components::LineStrip3D> strips;
+    strips.reserve(loops.size());
+    for (const auto& [a, b] : loops) {
+        strips.emplace_back(toRerun({a, b}));
+    }
+    impl_->rec.log("world/loops",
+                   rerun::LineStrips3D(strips).with_colors(rerun::Color(255, 220, 0)).with_radii(
+                       0.004f));
 }
 
 }  // namespace rtvm

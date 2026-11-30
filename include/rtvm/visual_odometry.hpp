@@ -71,6 +71,14 @@ struct FrameKeypoints {
     std::vector<KeypointRole> roles;   // one per pixel
 };
 
+// A map point, for visualization: where it is and where it was first seen.
+struct MapPointView {
+    Eigen::Vector3d position;   // world coordinates (VO frame: first camera = origin)
+    int first_keyframe;         // the keyframe that created it
+    cv::Point2f first_pixel;    // raw keypoint pixel in that keyframe's image
+    int observations;           // how many keyframes saw it
+};
+
 // Size and connectivity of the local map. A point seen by one keyframe only gives
 // bundle adjustment nothing to work with, so the observations per point matter.
 struct MapStats {
@@ -107,7 +115,12 @@ public:
 
     // One pose per tracked frame, rebuilt from the keyframe poses in the graph.
     // Equal to the poses track() returned until the graph is optimized.
-    std::vector<Pose> trajectory() const;
+    std::vector<Pose> trajectory() const { return trajectory(graph_); }
+
+    // The same, but with the keyframe poses of another graph: a copy of graph() that was
+    // optimized separately (e.g. to preview a loop correction without changing tracking).
+    // Throws if the graph has fewer nodes than graph().
+    std::vector<Pose> trajectory(const PoseGraph& graph) const;
 
     // Optimizes the pose graph (uses the loop edges). Chain edges are first re-measured from the
     // current poses, so poses refined by local BA aren't pulled back to the old PnP values.
@@ -128,6 +141,7 @@ public:
     const FrameKeypoints& lastKeypoints() const { return last_keypoints_; }
     const PoseGraph& graph() const { return graph_; }
     MapStats mapStats() const;
+    std::vector<MapPointView> mapPoints() const;   // a copy of the map, read-only
     const std::vector<LoopRecord>& loops() const { return loops_; }
 
 private:

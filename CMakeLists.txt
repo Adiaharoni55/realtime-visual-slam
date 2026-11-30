@@ -193,7 +193,7 @@ if(RTVM_WITH_RERUN)
     endif()
 
     # run_vo gets the Visualizer and its --viz / --rrd flags (#ifdef RTVM_WITH_RERUN).
-    target_sources(rtvm_run_vo PRIVATE apps/visualizer.cpp apps/ply_reader.cpp)
+    target_sources(rtvm_run_vo PRIVATE apps/visualizer.cpp apps/live_view.cpp apps/ply_reader.cpp)
     target_link_libraries(rtvm_run_vo PRIVATE rerun_sdk)
     target_compile_definitions(rtvm_run_vo PRIVATE RTVM_WITH_RERUN)
     if(APPLE)

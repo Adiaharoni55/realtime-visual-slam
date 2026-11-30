@@ -1,0 +1,81 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <Eigen/Core>
+#include <opencv2/core.hpp>
+
+#include "rtvm/camera.hpp"
+#include "rtvm/pose.hpp"
+#include "rtvm/pose_graph.hpp"
+#include "rtvm/tum_dataset.hpp"
+#include "rtvm/visual_odometry.hpp"
+#include "visualizer.hpp"
+
+namespace rtvm {
+
+// What run_vo shows in the viewer, frame by frame: decides what to show, the Visualizer logs it.
+//
+// World frame: the ground-truth frame (Z up). VO is anchored at the first frame that has a true
+// pose (frames before it aren't shown). Without any ground truth: VO's frame, turned Z up.
+//
+// Loop closures: at each accepted loop, a COPY of the pose graph is optimized and the corrected
+// keyframes, map and path are shown ("the snap"). Tracking keeps the real graph unchanged, so
+// the results are the same as without the viewer. Frames after a snap are shown with the
+// newest keyframe's correction.
+class LiveView {
+public:
+    // rrd_path empty: open the viewer; otherwise save to that file. cloud_path (optional): a
+    // PLY in the world frame, shown as a backdrop.
+    LiveView(const PinholeCamera& camera, const std::string& rrd_path,
+             const std::vector<Frame>& frames, const std::string& cloud_path);
+
+    // After vo.track() on a frame. index: frame number shown on the timeline. color: BGR image.
+    // person_mask: the masked pixels (empty without --mask). frame_ms: masking + tracking time.
+    void addFrame(int index, const Frame& frame, const cv::Mat& color, const cv::Mat& person_mask,
+                  const Pose& pose, const VisualOdometry& vo, double frame_ms);
+
+    // After vo.optimize() at the end: shows the final correction one tick after the last frame.
+    // before: a copy of vo.graph() from just before optimize().
+    void showFinalCorrection(const VisualOdometry& vo, const PoseGraph& before);
+
+    double seconds() const { return seconds_; }   // time spent in addFrame / showFinal...
+
+private:
+    // Show a correction: optimized vs reference are the same graph before/after optimizing.
+    // A large correction is animated over extra "playback" ticks. pose: the current frame's
+    // VO pose; truth: its true pose (for the error plot), if known.
+    void snap(const VisualOdometry& vo, const PoseGraph& optimized, const PoseGraph& reference,
+              const Pose& pose, const std::optional<Pose>& truth);
+
+    // Keyframes and loop lines (and the map points, if with_map), with the current corrections.
+    // graph: the keyframe poses the corrections apply to: vo.graph() during the run, the graph
+    // from before optimize() for the final correction (vo.graph() is already corrected then).
+    void logBackEnd(const VisualOdometry& vo, const PoseGraph& graph, bool with_map);
+
+    // Shown world pose of keyframe k: world <- correction <- the graph's pose.
+    Pose shownKeyframe(const PoseGraph& graph, int k) const;
+
+    Visualizer viz_;
+    Pose T_world_vo_ = Pose::Identity();       // VO's frame (first camera) -> world
+    bool anchored_ = false;                    // T_world_vo_ known yet?
+    std::size_t first_shown_ = 0;              // VO frame number of the first shown frame
+    std::size_t tracked_ = 0;                  // frames tracked so far
+    std::vector<Eigen::Vector3d> raw_path_;    // uncorrected positions (world), shown frames
+    std::vector<Eigen::Vector3d> shown_path_;  // corrected positions (world), shown frames
+    std::vector<Pose> correction_;             // per keyframe, in VO's frame: graph -> shown
+    Pose live_correction_ = Pose::Identity();  // for frames and keyframes after the last snap
+    std::vector<std::array<std::uint8_t, 3>> map_colors_;   // per map point id
+    std::int64_t step_ = 0;                    // next tick on the "playback" timeline
+    Pose last_pose_ = Pose::Identity();        // VO pose of the last frame
+    int last_index_ = 0;                       // timeline position of the last frame
+    double last_timestamp_ = 0.0;
+    std::optional<Pose> last_truth_;
+    double seconds_ = 0.0;
+};
+
+}  // namespace rtvm

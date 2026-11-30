@@ -36,11 +36,14 @@ void VisualOdometry::enableLoopDetection(const std::string& vocabulary_path, Loo
     loop_detector_ = std::make_unique<LoopDetector>(vocabulary_path, params);
 }
 
-std::vector<Pose> VisualOdometry::trajectory() const {
+std::vector<Pose> VisualOdometry::trajectory(const PoseGraph& graph) const {
+    if (graph.numNodes() < graph_.numNodes()) {
+        throw std::invalid_argument("VisualOdometry::trajectory: graph has too few nodes");
+    }
     std::vector<Pose> poses;
     poses.reserve(anchors_.size());
     for (const FrameAnchor& anchor : anchors_) {
-        const Pose frame_pose = graph_.pose(anchor.keyframe_id) * anchor.relative;
+        const Pose frame_pose = graph.pose(anchor.keyframe_id) * anchor.relative;
         poses.push_back(frame_pose);
     }
     return poses;
@@ -216,6 +219,18 @@ Pose VisualOdometry::track(const cv::Mat& gray, const cv::Mat& depth, const cv::
 
     anchors_.push_back(FrameAnchor{keyframe_id_, relativePose(keyframe_pose_, pose_)});
     return pose_;
+}
+
+std::vector<MapPointView> VisualOdometry::mapPoints() const {
+    std::vector<MapPointView> view;
+    view.reserve(map_points_.size());
+    for (const MapPoint& mp : map_points_) {
+        // A point is created by the keyframe that first saw it: its first observation.
+        const auto& [kf, kp] = mp.observations.front();
+        view.push_back({mp.position, kf, keyframes_[kf].features.keypoints[kp].pt,
+                        static_cast<int>(mp.observations.size())});
+    }
+    return view;
 }
 
 MapStats VisualOdometry::mapStats() const {

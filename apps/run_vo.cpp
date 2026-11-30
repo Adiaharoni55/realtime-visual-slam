@@ -17,8 +17,7 @@
 #include "rtvm/segmentation.hpp"
 
 #ifdef RTVM_WITH_RERUN
-#include "ply_reader.hpp"
-#include "visualizer.hpp"
+#include "live_view.hpp"
 #endif
 
 namespace {
@@ -165,41 +164,13 @@ int main(int argc, char** argv) {
     const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
 
 #ifdef RTVM_WITH_RERUN
-    // The viewer (optional). VO poses are relative to the first frame; the viewer's world is
-    // the ground-truth frame (Z up), so VO is anchored at the first frame that has a true pose
-    // (in some sequences, e.g. fr3/walking_xyz, ground truth starts a few frames late; those
-    // first frames aren't shown). Without any ground truth, only turn the camera axes
-    // (x right, y down, z forward) to Z up, from frame 0.
-    std::unique_ptr<rtvm::Visualizer> visualizer;
-    rtvm::Pose T_world_vo = rtvm::Pose::Identity();   // VO's frame (first camera) -> world
-    bool anchored = false;                            // T_world_vo known yet?
-    std::vector<Eigen::Vector3d> viz_positions;   // estimated path so far, in the world frame
-    double viz_seconds = 0.0;                     // time spent logging (part of the time per frame)
+    // The viewer (optional): see LiveView for what it shows and in which frame.
+    std::unique_ptr<rtvm::LiveView> live_view;
     if (viz || !rrd_path.empty()) {
         if (!rrd_path.empty()) {
             std::cout << "Saving Rerun recording to " << rrd_path << '\n';
         }
-        visualizer = std::make_unique<rtvm::Visualizer>(camera, rrd_path);
-        std::vector<Eigen::Vector3d> truth;
-        for (const rtvm::Frame& f : frames) {
-            if (f.ground_truth) truth.push_back(f.ground_truth->translation());
-        }
-        if (!truth.empty()) {
-            visualizer->logGroundTruth(truth);
-        } else {
-            Eigen::Matrix3d R;   // columns: where the camera's x, y, z axes point in the world
-            R << 1, 0,  0,
-                 0, 0,  1,
-                 0, -1, 0;
-            T_world_vo.linear() = R;
-            anchored = true;
-        }
-        if (!cloud_path.empty()) {
-            const rtvm::ColoredCloud cloud = rtvm::readPly(cloud_path);
-            visualizer->logCloud(cloud.points, cloud.colors);
-            std::cout << "Cloud: " << cloud.points.size() << " points from " << cloud_path << '\n';
-        }
-        viz_positions.reserve(frames.size());
+        live_view = std::make_unique<rtvm::LiveView>(camera, rrd_path, frames, cloud_path);
     }
 #endif
 
@@ -215,7 +186,7 @@ int main(int argc, char** argv) {
         cv::Mat color;
         bool need_color = static_cast<bool>(segmenter);
 #ifdef RTVM_WITH_RERUN
-        need_color = need_color || visualizer;
+        need_color = need_color || live_view;
 #endif
         if (need_color) {
             color = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_COLOR);
@@ -254,56 +225,9 @@ int main(int argc, char** argv) {
         trajectory.push_back({timestamp, pose});
 
 #ifdef RTVM_WITH_RERUN
-        if (visualizer && !anchored && frames[i].ground_truth) {
-            // This frame's VO pose lands exactly on its true pose: world <- camera <- VO frame.
-            T_world_vo = *frames[i].ground_truth * pose.inverse();
-            anchored = true;
-        }
-        if (visualizer && anchored) {
-            const auto viz_start = std::chrono::steady_clock::now();
-            const rtvm::Pose T_wc = T_world_vo * pose;
-            viz_positions.push_back(T_wc.translation());
-            visualizer->setFrame(static_cast<int>(i) + start_frame, timestamp);
-            visualizer->logFrame(color, T_wc);
-            visualizer->logTrajectory(viz_positions);
-            visualizer->logKeypoints(vo.lastKeypoints());
-            if (!person.empty()) visualizer->logPersonMask(person);
-
-            visualizer->logScalar("inliers", s.inliers);
-            visualizer->logScalar("frame_ms", frame_ms);
-            if (frames[i].ground_truth) {
-                // Both in the world frame, VO anchored at the first true pose (see above).
-                const double error_m =
-                    (T_wc.translation() - frames[i].ground_truth->translation()).norm();
-                visualizer->logScalar("position_error_cm", 100.0 * error_m);
-            }
-
-            using Level = rtvm::Visualizer::Level;
-            if (!s.success) {
-                visualizer->logEvent(
-                    s.rejected ? "Tracking: estimate rejected by the sanity check (" +
-                                     std::to_string(s.inliers) + " inliers)"
-                               : "Tracking failed: PnP found no pose (" +
-                                     std::to_string(s.matches) + " matches)",
-                    Level::Error);
-            }
-            if (s.new_keyframe) {
-                visualizer->logEvent("New keyframe " + std::to_string(vo.keyframes() - 1) +
-                                     " (" + std::to_string(s.inliers) + " inliers)");
-            }
-            if (s.loop_accepted) {
-                visualizer->logEvent("Loop accepted: keyframe " + std::to_string(s.loop_candidate) +
-                                     " (" + std::to_string(s.loop_inliers) + " inliers)");
-            } else if (s.loop_candidate >= 0) {
-                const std::string reason =
-                    s.loop_inconsistent
-                        ? "disagrees with odometry (consistency check)"
-                        : "PnP verification failed (" + std::to_string(s.loop_inliers) + " inliers)";
-                visualizer->logEvent("Loop rejected: keyframe " + std::to_string(s.loop_candidate) +
-                                     ", " + reason, Level::Warning);
-            }
-            viz_seconds += std::chrono::duration<double>(
-                               std::chrono::steady_clock::now() - viz_start).count();
+        if (live_view) {
+            live_view->addFrame(static_cast<int>(i) + start_frame, frames[i], color, person, pose,
+                                vo, frame_ms);
         }
 #endif
 
@@ -335,7 +259,12 @@ int main(int argc, char** argv) {
     // Optimize the pose graph: the loop edges pull the drifted poses back.
     if (vo.loopEdges() > 0) {
         std::cout << "Optimizing pose graph...\n";
+        const rtvm::PoseGraph before = vo.graph();   // for the viewer's before/after
         vo.optimize();
+#ifdef RTVM_WITH_RERUN
+        if (live_view) live_view->showFinalCorrection(vo, before);
+#endif
+        static_cast<void>(before);   // unused without Rerun
     }
 
     // The corrected trajectory: poses from the (optimized) graph, with the original timestamps.
@@ -369,8 +298,8 @@ int main(int argc, char** argv) {
               << "Failed frames: " << vo.failures() << '\n'
               << "Average time per frame: " << ms / frames.size() << " ms\n";
 #ifdef RTVM_WITH_RERUN
-    if (visualizer) {
-        std::cout << "  of which visualization: " << 1000.0 * viz_seconds / frames.size()
+    if (live_view) {
+        std::cout << "  of which visualization: " << 1000.0 * live_view->seconds() / frames.size()
                   << " ms\n";
     }
 #endif

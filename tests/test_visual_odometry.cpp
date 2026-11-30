@@ -101,3 +101,31 @@ TEST(VisualOdometryKeypointsTest, RolesMatchStats) {
     EXPECT_EQ(count(rtvm::KeypointRole::Inlier) + count(rtvm::KeypointRole::Outlier), stats.matches);
     EXPECT_GE(stats.inliers, 20);
 }
+
+// The map view and the trajectory from a graph copy are read-only views of the same state.
+TEST(VisualOdometryKeypointsTest, MapPointsAndTrajectoryFromGraphCopy) {
+    rtvm::VisualOdometry vo(rtvm::PinholeCamera(525.0, 525.0, 319.5, 239.5));
+    const cv::Mat gray = texturedImage();
+    vo.track(gray, flatDepth());
+    vo.track(gray, flatDepth());
+
+    // The first keyframe creates a point for every keypoint with depth (the whole wall).
+    const std::vector<rtvm::MapPointView> map = vo.mapPoints();
+    ASSERT_FALSE(map.empty());
+    for (const rtvm::MapPointView& mp : map) {
+        EXPECT_EQ(mp.first_keyframe, 0);
+        EXPECT_GE(mp.observations, 1);
+        EXPECT_NEAR(mp.position.z(), 1.0, 1e-6);   // on the wall, 1 m in front of camera 0
+        EXPECT_GE(mp.first_pixel.x, 0.0f);
+        EXPECT_LT(mp.first_pixel.x, 640.0f);
+    }
+
+    // An unchanged copy of the graph gives exactly trajectory().
+    const std::vector<rtvm::Pose> direct = vo.trajectory();
+    const std::vector<rtvm::Pose> from_copy = vo.trajectory(rtvm::PoseGraph(vo.graph()));
+    ASSERT_EQ(direct.size(), from_copy.size());
+    for (std::size_t i = 0; i < direct.size(); ++i) {
+        EXPECT_TRUE(direct[i].isApprox(from_copy[i]));
+    }
+    EXPECT_THROW(vo.trajectory(rtvm::PoseGraph()), std::invalid_argument);
+}
