@@ -18,6 +18,8 @@
 //          from the first camera position to the free cell farthest from it. <grid>_path.png
 //          shows the labels, walls and path.
 // --grid-scale: pixels per cell in the walls / path images (default 4).
+// --rrd:   with --grid, also save the map as a Rerun recording (needs RTVM_WITH_RERUN): the
+//          cloud, the label map on the floor, heights, walls, the path, and the 2D map.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -47,6 +49,10 @@
 #include "rtvm/segmentation.hpp"
 #include "rtvm/tum_dataset.hpp"
 #include "rtvm/walls.hpp"
+
+#ifdef RTVM_WITH_RERUN
+#include "map_recorder.hpp"
+#endif
 
 namespace {
 
@@ -114,7 +120,7 @@ void printUsage(const char* program) {
               << " [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]"
               << " [--segment <model.onnx>] [--label-examples <folder>]"
               << " [--compare-poses <file>] [--path x0 y0 x1 y1] [--robot-radius r]"
-              << " [--grid-scale N]\n";
+              << " [--grid-scale N] [--rrd <file.rrd>]\n";
 }
 
 // Fits the floor to the points and prints the plane, or nothing if no floor is found.
@@ -426,8 +432,17 @@ std::vector<rtvm::WallSegment> saveWalls(const rtvm::OccupancyGrid& grid,
 // coordinates in meters; without a goal, the free cell farthest from start (by path).
 // Also finds the widest robot that could get from start to goal (the bottleneck of the widest
 // route) and what narrows it there, prints it and marks it on the image.
-void savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path& path, bool labels,
-              double radius, const Eigen::Vector2d& start, std::optional<Eigen::Vector2d> goal) {
+// What savePath drew, for the Rerun recording.
+struct PathResult {
+    cv::Mat image;                          // <path stem>_path.png
+    std::vector<Eigen::Vector2d> route;     // cell centers (floor x, y); empty: no path
+    std::vector<rtvm::WallSegment> walls;
+};
+
+PathResult savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path& path,
+                    bool labels, double radius, const Eigen::Vector2d& start,
+                    std::optional<Eigen::Vector2d> goal) {
+    PathResult result;
     const cv::Mat blocked = rtvm::blockedCells(grid);
     const cv::Mat inflated = rtvm::inflate(blocked, radius / grid.resolution());
     const double res = grid.resolution();
@@ -514,15 +529,17 @@ void savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path& path
     image.setTo(cv::Scalar(170, 215, 255), zone);
     {   // the walls, as in <grid>_walls.png
         const rtvm::WallParams wp;
-        const auto walls = rtvm::splitManhattan(rtvm::extractWalls(
-                                                    rtvm::wallCandidates(grid, wp.min_height),
-                                                    wp))
-                               .walls;
-        drawWalls(image, grid, walls, cv::Scalar(160, 160, 0), false);   // teal
+        result.walls = rtvm::splitManhattan(rtvm::extractWalls(
+                                                rtvm::wallCandidates(grid, wp.min_height), wp))
+                           .walls;
+        drawWalls(image, grid, result.walls, cv::Scalar(160, 160, 0), false);   // teal
     }
     if (route) {
         std::vector<cv::Point> pts;
-        for (const rtvm::Cell& c : *route) pts.push_back(wallPixel(grid, center(c)));
+        for (const rtvm::Cell& c : *route) {
+            pts.push_back(wallPixel(grid, center(c)));
+            result.route.push_back(center(c));
+        }
         cv::polylines(image, pts, false, cv::Scalar(0, 170, 0), 3, cv::LINE_AA);
     }
     if (neck) {   // the widest robot at the narrowest point, and what stops a wider one
@@ -551,6 +568,8 @@ void savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path& path
     std::cout << "Saved " << out.string() << " (green path, blue start, red goal, teal walls, light"
               << " orange: too close for the robot, magenta ring: the widest robot at the"
               << " narrowest point)\n";
+    result.image = image;
+    return result;
 }
 
 // Prints how the compared map's walls match the reference walls, both ways.
@@ -817,13 +836,14 @@ int main(int argc, char** argv) {
     std::string compare_path;             // empty = no second map
     std::optional<Eigen::Vector4d> path_ends;   // x0 y0 x1 y1 from --path
     double robot_radius = 0.2;            // meters (a robot vacuum)
+    std::string rrd_path;                 // empty = no Rerun recording
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool takes_value =
             arg == "--poses" || arg == "--depth-dir" || arg == "--out" || arg == "--every" ||
             arg == "--step" || arg == "--max-depth" || arg == "--grid" || arg == "--segment" ||
             arg == "--label-examples" || arg == "--compare-poses" ||
-            arg == "--robot-radius" || arg == "--grid-scale";
+            arg == "--robot-radius" || arg == "--grid-scale" || arg == "--rrd";
         if (arg == "--path") {   // four values
             if (i + 4 >= argc) {
                 printUsage(argv[0]);
@@ -851,16 +871,24 @@ int main(int argc, char** argv) {
         else if (arg == "--compare-poses") compare_path = argv[++i];
         else if (arg == "--robot-radius") robot_radius = std::stod(argv[++i]);
         else if (arg == "--grid-scale") g_grid_scale = std::stoi(argv[++i]);
+        else if (arg == "--rrd") rrd_path = argv[++i];
         else positional.push_back(arg);
     }
     if (positional.size() != 2 || every < 1 || step < 1 || max_depth <= 0.0 ||
         (!examples_dir.empty() && (grid_path.empty() || model_path.empty())) ||
-        (!compare_path.empty() && grid_path.empty()) || robot_radius < 0.0 ||
+        (!compare_path.empty() && grid_path.empty()) || (!rrd_path.empty() && grid_path.empty()) ||
+        robot_radius < 0.0 ||
         g_grid_scale < 1 || g_grid_scale > 20) {
         printUsage(argv[0]);
         return 1;
     }
 
+#ifndef RTVM_WITH_RERUN
+    if (!rrd_path.empty()) {
+        std::cerr << "--rrd: built without Rerun (configure with -DRTVM_WITH_RERUN=ON)\n";
+        return 1;
+    }
+#endif
     if (!depth_dir.empty() && !std::filesystem::is_directory(depth_dir)) {
         std::cerr << "Depth folder " << depth_dir << " does not exist\n";
         return 1;
@@ -1052,7 +1080,31 @@ int main(int argc, char** argv) {
                           : Eigen::Vector2d(first_camera.x(), first_camera.y());
             std::optional<Eigen::Vector2d> goal;
             if (path_ends) goal = Eigen::Vector2d(path_ends->z(), path_ends->w());
-            savePath(grid, grid_path, segmenter != nullptr, robot_radius, start, goal);
+            const PathResult planned =
+                savePath(grid, grid_path, segmenter != nullptr, robot_radius, start, goal);
+#ifdef RTVM_WITH_RERUN
+            if (!rrd_path.empty()) {
+                // Everything in the floor frame: the map lies on z = 0.
+                rtvm::MapRecorder recorder(rrd_path);
+                std::vector<Eigen::Vector3d> floor_points;
+                std::vector<std::array<std::uint8_t, 3>> rgb;
+                floor_points.reserve(points.size());
+                rgb.reserve(points.size());
+                for (const ColoredPoint& p : points) {
+                    floor_points.push_back(world_to_floor * p.position);
+                    rgb.push_back({p.bgr[2], p.bgr[1], p.bgr[0]});
+                }
+                recorder.logCloud(floor_points, rgb);
+                recorder.logCameraPath(transformAll(cameras, world_to_floor));
+                recorder.logGrid(grid);
+                recorder.logWalls(planned.walls);
+                if (!planned.route.empty()) recorder.logPath(planned.route);
+                recorder.logMapImage(planned.image);
+                std::cout << "Saved " << rrd_path << " (Rerun recording of the map)\n";
+            }
+#else
+            static_cast<void>(planned);
+#endif
             if (!examples_dir.empty()) {
                 saveLabelExamples(grid, world_to_floor, points, frame_starts, cameras,
                                   frame_infos, examples_dir);

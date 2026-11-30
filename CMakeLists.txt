@@ -199,6 +199,14 @@ if(RTVM_WITH_RERUN)
     if(APPLE)
         target_link_options(rtvm_run_vo PRIVATE -Wl,-w)
     endif()
+
+    # export_cloud gets --rrd: the room map as a Rerun recording.
+    target_sources(rtvm_export_cloud PRIVATE apps/map_recorder.cpp)
+    target_link_libraries(rtvm_export_cloud PRIVATE rerun_sdk)
+    target_compile_definitions(rtvm_export_cloud PRIVATE RTVM_WITH_RERUN)
+    if(APPLE)
+        target_link_options(rtvm_export_cloud PRIVATE -Wl,-w)
+    endif()
 endif()
 
 # The app uses the library (and inherits its PUBLIC include folder)
