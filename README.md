@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/Adiaharoni55/realtime-visual-slam/actions/workflows/ci.yml/badge.svg)](https://github.com/Adiaharoni55/realtime-visual-slam/actions/workflows/ci.yml)
 
-https://github.com/user-attachments/assets/9c9abab4-93c7-4195-bb4a-670ef9240286
+https://github.com/user-attachments/assets/34d6c002-582b-4097-b41e-c2e86d133bc8
 
 *Loop closure on TUM fr2/desk: back at its start, the camera recognizes the place, and the pose graph pulls the drifted path (blue) onto the ground truth (gray). The error drops from 16 cm to 1.5 cm.*
 
