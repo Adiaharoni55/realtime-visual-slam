@@ -16,6 +16,11 @@
 #include "rtvm/visual_odometry.hpp"
 #include "rtvm/segmentation.hpp"
 
+#ifdef RTVM_WITH_RERUN
+#include "ply_reader.hpp"
+#include "visualizer.hpp"
+#endif
+
 namespace {
 
 void printUsage(const char* program) {
@@ -23,19 +28,22 @@ void printUsage(const char* program) {
               << " <TUM folder> <camera yaml>"
               << " [max_translation_m] [max_rotation_deg] [min_inliers]"
               << " [--vocab <file>] [--ba]"
-              << " [--mask <model.onnx>] [--start <frame>]\n";
+              << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>]\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    // Split the arguments: "--vocab <file>", "--mask <file>", "--start <frame>" and "--ba" are
-    // named (anywhere), all others are positional, in order.
+    // Split the arguments: "--vocab <file>", "--mask <file>", "--start <frame>", "--rrd <file>",
+    // "--cloud <file>", "--ba" and "--viz" are named (anywhere), all others are positional, in order.
     std::vector<std::string> positional;
     std::string vocab_path;   // empty = no loop detection
     std::string mask_path;    // empty = no masking
     bool local_ba = false;    // --ba: local bundle adjustment after each keyframe
     int start_frame = 0;      // --start: skip the frames before this one (for repeated runs)
+    bool viz = false;         // --viz: show the run live in the Rerun viewer
+    std::string rrd_path;     // --rrd: save the run as a Rerun recording instead
+    std::string cloud_path;   // --cloud: with --viz/--rrd, show this PLY (world frame) as backdrop
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--vocab") {
@@ -56,8 +64,22 @@ int main(int argc, char** argv) {
                 return 1;
             }
             start_frame = std::stoi(argv[++i]);
+        } else if (arg == "--rrd") {
+            if (i + 1 >= argc) {   // no file after --rrd
+                printUsage(argv[0]);
+                return 1;
+            }
+            rrd_path = argv[++i];
+        } else if (arg == "--cloud") {
+            if (i + 1 >= argc) {   // no file after --cloud
+                printUsage(argv[0]);
+                return 1;
+            }
+            cloud_path = argv[++i];
         } else if (arg == "--ba") {
             local_ba = true;          // a flag: no value follows
+        } else if (arg == "--viz") {
+            viz = true;
         } else {
             positional.push_back(arg);
         }
@@ -77,6 +99,16 @@ int main(int argc, char** argv) {
         std::cerr << "Mask not found: " << mask_path << '\n';
         return 1;
     }
+    if (!cloud_path.empty() && !std::filesystem::exists(cloud_path)) {
+        std::cerr << "Cloud not found: " << cloud_path << '\n';
+        return 1;
+    }
+#ifndef RTVM_WITH_RERUN
+    if (viz || !rrd_path.empty() || !cloud_path.empty()) {
+        std::cerr << "--viz / --rrd / --cloud: built without Rerun (configure with -DRTVM_WITH_RERUN=ON)\n";
+        return 1;
+    }
+#endif
 
     const std::filesystem::path output_dir = "output";
     std::filesystem::create_directories(output_dir);
@@ -132,6 +164,41 @@ int main(int argc, char** argv) {
     }
     const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
 
+#ifdef RTVM_WITH_RERUN
+    // The viewer (optional). VO poses are relative to the first frame; the viewer's world is
+    // the ground-truth frame (Z up), so VO's first pose is placed at the first true pose.
+    // Without ground truth, only turn the camera axes (x right, y down, z forward) to Z up.
+    std::unique_ptr<rtvm::Visualizer> visualizer;
+    rtvm::Pose T_world_first = rtvm::Pose::Identity();
+    std::vector<Eigen::Vector3d> viz_positions;   // estimated path so far, in the world frame
+    if (viz || !rrd_path.empty()) {
+        if (!rrd_path.empty()) {
+            std::cout << "Saving Rerun recording to " << rrd_path << '\n';
+        }
+        visualizer = std::make_unique<rtvm::Visualizer>(camera, rrd_path);
+        if (frames.front().ground_truth) {
+            T_world_first = *frames.front().ground_truth;
+            std::vector<Eigen::Vector3d> truth;
+            for (const rtvm::Frame& f : frames) {
+                if (f.ground_truth) truth.push_back(f.ground_truth->translation());
+            }
+            visualizer->logGroundTruth(truth);
+        } else {
+            Eigen::Matrix3d R;   // columns: where the camera's x, y, z axes point in the world
+            R << 1, 0,  0,
+                 0, 0,  1,
+                 0, -1, 0;
+            T_world_first.linear() = R;
+        }
+        if (!cloud_path.empty()) {
+            const rtvm::ColoredCloud cloud = rtvm::readPly(cloud_path);
+            visualizer->logCloud(cloud.points, cloud.colors);
+            std::cout << "Cloud: " << cloud.points.size() << " points from " << cloud_path << '\n';
+        }
+        viz_positions.reserve(frames.size());
+    }
+#endif
+
     csv << std::fixed << std::setprecision(6);
     csv << "timestamp,matches,inliers,success,new_keyframe,loop_candidate,loop_score,loop_inliers,loop_accepted,rejected,masked,loop_inconsistent\n";
 
@@ -140,10 +207,19 @@ int main(int argc, char** argv) {
         cv::Mat gray = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_GRAYSCALE);
         cv::Mat depth = cv::imread(dir + "/" + frames[i].depth_path, cv::IMREAD_UNCHANGED);
 
+        // The color image, only if something needs it (masking or the viewer).
+        cv::Mat color;
+        bool need_color = static_cast<bool>(segmenter);
+#ifdef RTVM_WITH_RERUN
+        need_color = need_color || visualizer;
+#endif
+        if (need_color) {
+            color = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_COLOR);
+        }
+
         cv::Mat static_mask;   // empty = features everywhere
         double masked = 0.0;   // fraction of the image that is masked
         if (segmenter) {
-            const cv::Mat color = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_COLOR);
             cv::Mat person = segmenter->segment(color);       // 255 = person
             cv::dilate(person, person, kernel);               // cover the edges too
             static_mask = 255 - person;                       // 255 = static background
@@ -167,6 +243,16 @@ int main(int argc, char** argv) {
             << s.loop_inconsistent << '\n';
 
         trajectory.push_back({timestamp, pose});
+
+#ifdef RTVM_WITH_RERUN
+        if (visualizer) {
+            const rtvm::Pose T_wc = T_world_first * pose;
+            viz_positions.push_back(T_wc.translation());
+            visualizer->setFrame(static_cast<int>(i) + start_frame, timestamp);
+            visualizer->logFrame(color, T_wc);
+            visualizer->logTrajectory(viz_positions);
+        }
+#endif
 
         if (i % 100 == 0) {
             std::cout << "Frame " << i << " / " << frames.size() << '\n';

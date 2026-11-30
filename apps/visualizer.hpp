@@ -1,0 +1,56 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <Eigen/Core>
+#include <opencv2/core.hpp>
+
+#include "rtvm/camera.hpp"
+#include "rtvm/pose.hpp"
+
+namespace rtvm {
+
+// Logs the SLAM state to the Rerun viewer, frame by frame. Rerun stays inside the .cpp, so
+// only programs built with RTVM_WITH_RERUN need its headers.
+//
+// Entity tree (a transform on a parent moves everything below it):
+//   world                  world frame, Z up
+//   world/camera           camera-to-world pose, every frame
+//   world/camera/image     pinhole + image: drawn as a frustum in the 3D view
+//   world/trajectory       estimated camera path (blue)
+//   world/ground_truth     true camera path (gray), logged once
+//   world/cloud            colored point cloud of the scene (optional), logged once
+class Visualizer {
+public:
+    // rrd_path empty: open the viewer (the `rerun` command must be on PATH).
+    // Otherwise: write a recording to that file, to open later with `rerun <file>`.
+    explicit Visualizer(const PinholeCamera& camera, const std::string& rrd_path = "");
+    ~Visualizer();
+
+    // Sets the time for everything logged next: frame index and TUM timestamp (seconds).
+    void setFrame(int index, double timestamp);
+
+    // The camera pose (camera-to-world) and its image (BGR, as OpenCV loads it).
+    void logFrame(const cv::Mat& bgr, const Pose& T_wc);
+
+    // The estimated path so far (world positions), as a blue line.
+    void logTrajectory(const std::vector<Eigen::Vector3d>& positions);
+
+    // The true path, as a gray line. Static: shown at every time, log it once.
+    void logGroundTruth(const std::vector<Eigen::Vector3d>& positions);
+
+    // A colored point cloud in world coordinates (e.g. from rtvm_export_cloud), under
+    // world/cloud. Static, like the ground truth: a fixed backdrop for the camera.
+    void logCloud(const std::vector<Eigen::Vector3f>& points,
+                  const std::vector<std::array<std::uint8_t, 3>>& colors);
+
+private:
+    struct Impl;                    // holds the Rerun recording, defined in the .cpp
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace rtvm

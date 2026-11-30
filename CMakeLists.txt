@@ -184,12 +184,20 @@ if(RTVM_WITH_RERUN)
         FetchContent_MakeAvailable(rerun_sdk)
     endblock()
 
-    add_executable(rtvm_rerun_demo apps/rerun_demo.cpp)
+    add_executable(rtvm_rerun_demo apps/rerun_demo.cpp apps/ply_reader.cpp)
     target_link_libraries(rtvm_rerun_demo PRIVATE rtvm_core rerun_sdk rtvm_warnings rtvm_sanitizers)
     # Rerun's prebuilt library targets a newer macOS (26.5) than our build (26.0), so the
     # linker prints one warning per object file. Harmless here; silence linker warnings.
     if(APPLE)
         target_link_options(rtvm_rerun_demo PRIVATE -Wl,-w)
+    endif()
+
+    # run_vo gets the Visualizer and its --viz / --rrd flags (#ifdef RTVM_WITH_RERUN).
+    target_sources(rtvm_run_vo PRIVATE apps/visualizer.cpp apps/ply_reader.cpp)
+    target_link_libraries(rtvm_run_vo PRIVATE rerun_sdk)
+    target_compile_definitions(rtvm_run_vo PRIVATE RTVM_WITH_RERUN)
+    if(APPLE)
+        target_link_options(rtvm_run_vo PRIVATE -Wl,-w)
     endif()
 endif()
 
