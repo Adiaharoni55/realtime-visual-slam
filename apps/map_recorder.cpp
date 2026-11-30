@@ -1,6 +1,7 @@
 #include "map_recorder.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include <opencv2/imgcodecs.hpp>
@@ -10,6 +11,14 @@
 namespace rtvm {
 
 namespace {
+
+// A label's color for 3D. Unlabeled obstacles (black in the 2D map) are a dark blue-gray: it
+// reads as "obstacle" in 3D and lets the furniture colors stand out.
+rerun::Color labelRgb(CellLabel label) {
+    if (label == CellLabel::kObstacle) return {75, 85, 105};
+    const cv::Vec3b c = labelColor(label);   // BGR
+    return {c[2], c[1], c[0]};
+}
 
 rerun::Position3D toRerun(const Eigen::Vector3d& p) {
     return {static_cast<float>(p.x()), static_cast<float>(p.y()), static_cast<float>(p.z())};
@@ -57,33 +66,47 @@ void MapRecorder::logCameraPath(const std::vector<Eigen::Vector3d>& cameras) {
                               .with_radii(0.008f));
 }
 
-void MapRecorder::logGrid(const OccupancyGrid& grid, const GridParams& params) {
+void MapRecorder::logGrid(const OccupancyGrid& grid, const GridParams& params,
+                          const cv::Mat& zone) {
     const double res = grid.resolution();
     const Eigen::Vector2d o = grid.origin();
     const float x0 = static_cast<float>(o.x());
     const float y0 = static_cast<float>(o.y());
-    const float x1 = static_cast<float>(o.x() + grid.width() * res);
-    const float y1 = static_cast<float>(o.y() + grid.height() * res);
 
-    // The label map as a texture on a quad at z = 0. toLabelImage has +y up (row 0 = the
-    // largest y), so the image's top-left corner goes to (x0, y1). Enlarged 4x with nearest
-    // neighbor, so the viewer's texture filtering doesn't blur the cells together.
-    cv::Mat bgr;
-    cv::resize(grid.toLabelImage(params), bgr, cv::Size(), 4.0, 4.0, cv::INTER_NEAREST);
-    cv::Mat rgb;
-    cv::cvtColor(bgr, rgb, cv::COLOR_BGR2RGB);
-    const auto w = static_cast<std::uint32_t>(rgb.cols);
-    const auto h = static_cast<std::uint32_t>(rgb.rows);
-    const std::vector<std::uint8_t> pixels(rgb.datastart, rgb.dataend);
-    impl_->rec.log_static(
-        "world/floor_map",
-        rerun::Mesh3D({{x0, y1, 0.0f}, {x1, y1, 0.0f}, {x1, y0, 0.0f}, {x0, y0, 0.0f}})
-            .with_vertex_texcoords({{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}})
-            .with_triangle_indices({{0, 2, 1}, {0, 3, 2}})
-            .with_albedo_texture_buffer(rerun::components::ImageBuffer(
-                rerun::Collection<std::uint8_t>(pixels)))
-            .with_albedo_texture_format(rerun::components::ImageFormat(
-                {w, h}, rerun::datatypes::ColorModel::RGB, rerun::datatypes::ChannelDatatype::U8)));
+    // The floor: one colored square per seen cell. Unknown cells are left out (not drawn gray),
+    // so the room's real shape shows instead of a rectangle around the whole grid. Free cells
+    // are off-white (white would vanish against the viewer's background), the robot's no-go
+    // zone light orange, occupied cells their label color (under the boxes).
+    std::vector<rerun::Position3D> vertices;
+    std::vector<rerun::Color> vertex_colors;
+    std::vector<rerun::datatypes::UVec3D> triangles;
+    for (int y = 0; y < grid.height(); ++y) {
+        for (int x = 0; x < grid.width(); ++x) {
+            const Cell cell{x, y};
+            const float l = grid.logOdds(cell);
+            if (std::abs(l) < 0.1f) continue;   // unknown
+            rerun::Color color(236, 236, 230);
+            if (l >= 0.1f) {
+                const std::optional<CellLabel> label = grid.label(cell, params);
+                color = label ? labelRgb(*label) : rerun::Color(75, 85, 105);
+            } else if (!zone.empty() && zone.at<std::uint8_t>(y, x) != 0) {
+                color = rerun::Color(255, 215, 170);
+            }
+            const float ax = x0 + static_cast<float>(x * res);
+            const float ay = y0 + static_cast<float>(y * res);
+            const float bx = ax + static_cast<float>(res);
+            const float by = ay + static_cast<float>(res);
+            const auto first = static_cast<std::uint32_t>(vertices.size());
+            vertices.insert(vertices.end(), {{ax, ay, 0.0f}, {bx, ay, 0.0f}, {bx, by, 0.0f},
+                                             {ax, by, 0.0f}});
+            vertex_colors.insert(vertex_colors.end(), 4, color);
+            triangles.push_back({first, first + 1, first + 2});
+            triangles.push_back({first, first + 2, first + 3});
+        }
+    }
+    impl_->rec.log_static("world/floor_map", rerun::Mesh3D(vertices)
+                                                 .with_vertex_colors(vertex_colors)
+                                                 .with_triangle_indices(triangles));
 
     // Heights: one box per occupied cell with a max height, from the floor up to it, capped at
     // kMaxBox: walls and tall shelves reach ~2.5 m and would wall the room in; capped, they're a
@@ -103,12 +126,7 @@ void MapRecorder::logGrid(const OccupancyGrid& grid, const GridParams& params) {
             centers.emplace_back(x0 + static_cast<float>((x + 0.5) * res),
                                  y0 + static_cast<float>((y + 0.5) * res), 0.5f * box);
             half_sizes.emplace_back(half, half, 0.5f * box);
-            const cv::Vec3b c = labelColor(*label);   // BGR; unlabeled obstacles are black
-            if (*label == CellLabel::kObstacle) {
-                colors.emplace_back(110, 110, 110);   // gray reads better than black in 3D
-            } else {
-                colors.emplace_back(c[2], c[1], c[0]);
-            }
+            colors.push_back(labelRgb(*label));
         }
     }
     impl_->rec.log_static("world/heights", rerun::Boxes3D::from_centers_and_half_sizes(
@@ -120,11 +138,12 @@ void MapRecorder::logGrid(const OccupancyGrid& grid, const GridParams& params) {
 void MapRecorder::logWalls(const std::vector<WallSegment>& walls, double height) {
     std::vector<rerun::components::LineStrip3D> outlines;
     const float h = static_cast<float>(height);
+    constexpr float kLift = 0.02f;   // bottom edge just above the floor mesh (no z-fighting)
     for (const WallSegment& wall : walls) {
         const float ax = static_cast<float>(wall.a.x()), ay = static_cast<float>(wall.a.y());
         const float bx = static_cast<float>(wall.b.x()), by = static_cast<float>(wall.b.y());
         outlines.emplace_back(std::vector<rerun::datatypes::Vec3D>{
-            {ax, ay, 0.0f}, {bx, by, 0.0f}, {bx, by, h}, {ax, ay, h}, {ax, ay, 0.0f}});
+            {ax, ay, kLift}, {bx, by, kLift}, {bx, by, h}, {ax, ay, h}, {ax, ay, kLift}});
     }
     impl_->rec.log_static("world/walls", rerun::LineStrips3D(outlines)
                                              .with_colors(rerun::Color(0, 160, 160))
@@ -135,12 +154,36 @@ void MapRecorder::logPath(const std::vector<Eigen::Vector2d>& route) {
     std::vector<rerun::datatypes::Vec3D> line;
     line.reserve(route.size());
     for (const Eigen::Vector2d& p : route) {
-        line.push_back({static_cast<float>(p.x()), static_cast<float>(p.y()), 0.03f});
+        // 5 cm up: on the floor's height it flickers against the floor mesh (z-fighting).
+        line.push_back({static_cast<float>(p.x()), static_cast<float>(p.y()), 0.05f});
     }
     impl_->rec.log_static("world/path",
                           rerun::LineStrips3D(rerun::components::LineStrip3D(line))
                               .with_colors(rerun::Color(0, 170, 0))
                               .with_radii(0.02f));
+}
+
+void MapRecorder::logBottleneck(const Eigen::Vector2d& center, double radius,
+                                const std::string& label) {
+    constexpr int kSegments = 48;
+    constexpr float kZ = 0.06f;   // just above the path
+    std::vector<rerun::datatypes::Vec3D> ring;
+    for (int i = 0; i <= kSegments; ++i) {
+        const double a = 2.0 * EIGEN_PI * i / kSegments;
+        ring.push_back({static_cast<float>(center.x() + radius * std::cos(a)),
+                        static_cast<float>(center.y() + radius * std::sin(a)), kZ});
+    }
+    const rerun::Color magenta(200, 0, 200);
+    impl_->rec.log_static("world/bottleneck",
+                          rerun::LineStrips3D(rerun::components::LineStrip3D(ring))
+                              .with_colors(magenta)
+                              .with_radii(0.012f));
+    impl_->rec.log_static("world/bottleneck/label",
+                          rerun::Points3D({{static_cast<float>(center.x()),
+                                            static_cast<float>(center.y()), kZ}})
+                              .with_colors(magenta)
+                              .with_radii({0.02f})
+                              .with_labels({label}));
 }
 
 void MapRecorder::logMapImage(const cv::Mat& bgr) {

@@ -437,6 +437,10 @@ struct PathResult {
     cv::Mat image;                          // <path stem>_path.png
     std::vector<Eigen::Vector2d> route;     // cell centers (floor x, y); empty: no path
     std::vector<rtvm::WallSegment> walls;
+    cv::Mat zone;                           // CV_8U, row = y: free, but too close for the robot
+    std::optional<Eigen::Vector2d> neck;    // the narrowest point (floor x, y), if any
+    double neck_radius = 0.0;               // the widest robot that fits there (meters)
+    std::string neck_label;                 // e.g. "narrowest: r <= 0.141 m (unseen floor)"
 };
 
 PathResult savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path& path,
@@ -524,6 +528,7 @@ PathResult savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path
     // Draw.
     cv::Mat image = wallCanvas(grid, labels);
     cv::Mat zone = (inflated != 0) & (blocked == 0);   // free, but blocked for the robot's body
+    result.zone = zone.clone();
     cv::flip(zone, zone, 0);   // masks have row = y; images have +y up
     cv::resize(zone, zone, image.size(), 0, 0, cv::INTER_NEAREST);
     image.setTo(cv::Scalar(170, 215, 255), zone);
@@ -552,14 +557,20 @@ PathResult savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path
         std::ostringstream text;
         text << "narrowest: r <= " << std::fixed << std::setprecision(3)
              << neck->clearance * res << " m (" << blocker_kind << ")";
-        // Centered under the ring, clear of the path's start and goal markers.
+        // Centered under the ring, clear of the path's start and goal markers. Large, with a
+        // thick white halo, so it stays readable over black obstacles and when scaled down.
+        constexpr double kFont = 0.8;
         int baseline = 0;
         const cv::Size ts =
-            cv::getTextSize(text.str(), cv::FONT_HERSHEY_SIMPLEX, 0.5, 4, &baseline);
-        const cv::Point tp = np + cv::Point(-ts.width / 2, ring + 8 + ts.height);
-        cv::putText(image, text.str(), tp, cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255),
-                    4, cv::LINE_AA);
-        cv::putText(image, text.str(), tp, cv::FONT_HERSHEY_SIMPLEX, 0.5, magenta, 1, cv::LINE_AA);
+            cv::getTextSize(text.str(), cv::FONT_HERSHEY_SIMPLEX, kFont, 2, &baseline);
+        const cv::Point tp = np + cv::Point(-ts.width / 2, ring + 10 + ts.height);
+        cv::putText(image, text.str(), tp, cv::FONT_HERSHEY_SIMPLEX, kFont,
+                    cv::Scalar(255, 255, 255), 8, cv::LINE_AA);
+        cv::putText(image, text.str(), tp, cv::FONT_HERSHEY_SIMPLEX, kFont, magenta, 2,
+                    cv::LINE_AA);
+        result.neck = center(neck->where);
+        result.neck_radius = neck->clearance * res;
+        result.neck_label = text.str();
     }
     if (s) cv::circle(image, wallPixel(grid, center(*s)), 7, cv::Scalar(255, 120, 0), cv::FILLED);
     if (g) cv::circle(image, wallPixel(grid, center(*g)), 7, cv::Scalar(0, 0, 230), cv::FILLED);
@@ -1096,9 +1107,12 @@ int main(int argc, char** argv) {
                 }
                 recorder.logCloud(floor_points, rgb);
                 recorder.logCameraPath(transformAll(cameras, world_to_floor));
-                recorder.logGrid(grid);
+                recorder.logGrid(grid, {}, planned.zone);
                 recorder.logWalls(planned.walls);
                 if (!planned.route.empty()) recorder.logPath(planned.route);
+                if (planned.neck) {
+                    recorder.logBottleneck(*planned.neck, planned.neck_radius, planned.neck_label);
+                }
                 recorder.logMapImage(planned.image);
                 std::cout << "Saved " << rrd_path << " (Rerun recording of the map)\n";
             }
