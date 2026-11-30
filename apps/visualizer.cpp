@@ -27,6 +27,7 @@ struct Visualizer::Impl {
     rerun::RecordingStream rec{"rtvm"};
     PinholeCamera camera;
     bool pinhole_logged = false;   // the pinhole needs the image size, known at the first frame
+    bool mask_classes_logged = false;
 
     explicit Impl(const PinholeCamera& cam) : camera(cam) {}
 };
@@ -114,6 +115,61 @@ void Visualizer::logCloud(const std::vector<Eigen::Vector3f>& points,
     for (const auto& c : colors) rgb.emplace_back(c[0], c[1], c[2]);
     impl_->rec.log_static("world/cloud",
                           rerun::Points3D(positions).with_colors(rgb).with_radii({0.005f}));
+}
+
+}  // namespace rtvm
+
+namespace rtvm {
+
+void Visualizer::logKeypoints(const FrameKeypoints& keypoints) {
+    std::vector<rerun::Position2D> positions;
+    std::vector<rerun::Color> colors;
+    positions.reserve(keypoints.pixels.size());
+    colors.reserve(keypoints.pixels.size());
+    for (std::size_t i = 0; i < keypoints.pixels.size(); ++i) {
+        positions.emplace_back(keypoints.pixels[i].x, keypoints.pixels[i].y);
+        switch (keypoints.roles[i]) {
+            case KeypointRole::Inlier:    colors.emplace_back(40, 220, 60);   break;
+            case KeypointRole::Outlier:   colors.emplace_back(240, 40, 40);   break;
+            case KeypointRole::Unmatched: colors.emplace_back(170, 170, 170); break;
+        }
+    }
+    // Radius in pixels: points under a pinhole live in the image's 2D space.
+    impl_->rec.log("world/camera/image/keypoints",
+                   rerun::Points2D(positions).with_colors(colors).with_radii({2.5f}));
+}
+
+void Visualizer::logPersonMask(const cv::Mat& mask) {
+    constexpr std::uint8_t kPersonClass = 15;   // Pascal VOC id, as the segmenter uses
+    if (!impl_->mask_classes_logged) {
+        // Class id -> name and color. Background must be listed too (fully transparent),
+        // otherwise the viewer gives it a color of its own.
+        impl_->rec.log_static(
+            "world/camera/image/mask",
+            rerun::AnnotationContext({
+                rerun::AnnotationInfo(0, "background", rerun::Rgba32(0, 0, 0, 0)),
+                rerun::AnnotationInfo(kPersonClass, "person", rerun::Rgba32(255, 0, 200, 140)),
+            }));
+        impl_->mask_classes_logged = true;
+    }
+    cv::Mat classes(mask.size(), CV_8U, cv::Scalar(0));
+    classes.setTo(kPersonClass, mask);   // continuous, so its data can be passed as one block
+    const std::vector<std::uint8_t> pixels(classes.datastart, classes.dataend);
+    impl_->rec.log("world/camera/image/mask",
+                   rerun::SegmentationImage(rerun::Collection<std::uint8_t>(pixels),
+                                            {static_cast<std::uint32_t>(classes.cols),
+                                             static_cast<std::uint32_t>(classes.rows)}));
+}
+
+void Visualizer::logScalar(const std::string& name, double value) {
+    impl_->rec.log("plots/" + name, rerun::Scalars(value));
+}
+
+void Visualizer::logEvent(const std::string& text, Level level) {
+    const rerun::TextLogLevel rerun_level = level == Level::Error     ? rerun::TextLogLevel::Error
+                                            : level == Level::Warning ? rerun::TextLogLevel::Warning
+                                                                      : rerun::TextLogLevel::Info;
+    impl_->rec.log("events", rerun::TextLog(text).with_level(rerun_level));
 }
 
 }  // namespace rtvm

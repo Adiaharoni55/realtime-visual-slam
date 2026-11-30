@@ -146,6 +146,12 @@ Pose VisualOdometry::track(const cv::Mat& gray, const cv::Mat& depth, const cv::
     FrameFeatures current = detectOrb(gray, static_mask);
     last_stats_ = TrackStats{};
 
+    // Record the keypoints (before `current` is moved into a keyframe); roles are filled in
+    // once matching and PnP have run.
+    last_keypoints_.pixels.clear();
+    for (const cv::KeyPoint& kp : current.keypoints) last_keypoints_.pixels.push_back(kp.pt);
+    last_keypoints_.roles.assign(current.keypoints.size(), KeypointRole::Unmatched);
+
     if (!has_keyframe_) {
         setKeyframe(std::move(current), depth);
         last_stats_.success = true;
@@ -162,6 +168,14 @@ Pose VisualOdometry::track(const cv::Mat& gray, const cv::Mat& depth, const cv::
 
         last_stats_.inliers = static_cast<int>(est.inliers.size());
         last_stats_.matches = static_cast<int>(matches.size());
+
+        // trainIdx: the keypoint in `current` (matchFeatures(a = keyframe, b = current)).
+        for (const cv::DMatch& m : matches) {
+            last_keypoints_.roles[m.trainIdx] = KeypointRole::Outlier;
+        }
+        for (int i : est.inliers) {
+            last_keypoints_.roles[matches[i].trainIdx] = KeypointRole::Inlier;
+        }
 
         // Sanity check: PnP can "succeed" with a few wrong matches that happen to agree.
         // Accept only with enough inliers and a physically possible step since the last frame

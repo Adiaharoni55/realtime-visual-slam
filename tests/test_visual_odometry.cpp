@@ -1,4 +1,7 @@
+#include <algorithm>
+
 #include <gtest/gtest.h>
+#include <opencv2/imgproc.hpp>
 
 #include "rtvm/pose.hpp"
 #include "rtvm/visual_odometry.hpp"
@@ -55,4 +58,46 @@ TEST(LoopConsistencyTest, RotationAloneCanReject) {
 TEST(LoopConsistencyTest, TranslationAloneCanReject) {
     const rtvm::Pose measured = measuredWith(makePose({0.6, 0.0, 0.0}, {1, 0, 0}, 1.0));
     EXPECT_FALSE(rtvm::loopConsistentWithOdometry(kPredicted, measured, 2.0, rtvm::VoParams{}));
+}
+
+namespace {
+
+// A textured image (blurred noise: lots of ORB corners) and a flat wall 1 m away.
+cv::Mat texturedImage() {
+    cv::Mat image(480, 640, CV_8U);
+    cv::RNG rng(7);
+    rng.fill(image, cv::RNG::UNIFORM, 0, 256);
+    cv::GaussianBlur(image, image, cv::Size(5, 5), 1.5);
+    return image;
+}
+
+cv::Mat flatDepth() { return cv::Mat(480, 640, CV_16U, cv::Scalar(5000)); }   // TUM: 5000 = 1 m
+
+}  // namespace
+
+// The keypoint record describes the last frame and agrees with its stats.
+TEST(VisualOdometryKeypointsTest, RolesMatchStats) {
+    rtvm::VisualOdometry vo(rtvm::PinholeCamera(525.0, 525.0, 319.5, 239.5));
+    const cv::Mat gray = texturedImage();
+    const cv::Mat depth = flatDepth();
+
+    // First frame: nothing to match against yet.
+    vo.track(gray, depth);
+    const rtvm::FrameKeypoints& first = vo.lastKeypoints();
+    ASSERT_FALSE(first.pixels.empty());
+    ASSERT_EQ(first.roles.size(), first.pixels.size());
+    for (rtvm::KeypointRole role : first.roles) EXPECT_EQ(role, rtvm::KeypointRole::Unmatched);
+
+    // Same image again: matched against the keyframe, the inliers are the ones PnP counted.
+    vo.track(gray, depth);
+    const rtvm::FrameKeypoints& second = vo.lastKeypoints();
+    const rtvm::TrackStats& stats = vo.lastStats();
+    ASSERT_TRUE(stats.success);
+    ASSERT_EQ(second.roles.size(), second.pixels.size());
+    const auto count = [&](rtvm::KeypointRole role) {
+        return static_cast<int>(std::count(second.roles.begin(), second.roles.end(), role));
+    };
+    EXPECT_EQ(count(rtvm::KeypointRole::Inlier), stats.inliers);
+    EXPECT_EQ(count(rtvm::KeypointRole::Inlier) + count(rtvm::KeypointRole::Outlier), stats.matches);
+    EXPECT_GE(stats.inliers, 20);
 }

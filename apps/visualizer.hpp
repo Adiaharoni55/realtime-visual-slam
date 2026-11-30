@@ -11,6 +11,7 @@
 
 #include "rtvm/camera.hpp"
 #include "rtvm/pose.hpp"
+#include "rtvm/visual_odometry.hpp"
 
 namespace rtvm {
 
@@ -21,9 +22,13 @@ namespace rtvm {
 //   world                  world frame, Z up
 //   world/camera           camera-to-world pose, every frame
 //   world/camera/image     pinhole + image: drawn as a frustum in the 3D view
+//     .../keypoints        this frame's keypoints: inliers green, outliers red, unmatched gray
+//     .../mask             the person mask (only with --mask), drawn over the image
 //   world/trajectory       estimated camera path (blue)
 //   world/ground_truth     true camera path (gray), logged once
 //   world/cloud            colored point cloud of the scene (optional), logged once
+//   plots/<name>           one value per frame, as a time series (e.g. plots/inliers)
+//   events                 text log: keyframes, loops, tracking failures
 class Visualizer {
 public:
     // rrd_path empty: open the viewer (the `rerun` command must be on PATH).
@@ -47,6 +52,20 @@ public:
     // world/cloud. Static, like the ground truth: a fixed backdrop for the camera.
     void logCloud(const std::vector<Eigen::Vector3f>& points,
                   const std::vector<std::array<std::uint8_t, 3>>& colors);
+
+    // The keypoints on the image (raw pixel coordinates), colored by role.
+    void logKeypoints(const FrameKeypoints& keypoints);
+
+    // The pixels left out of tracking (CV_8U, non-zero = masked person), drawn translucent
+    // over the image.
+    void logPersonMask(const cv::Mat& mask);
+
+    // One value of a time series, under plots/<name>.
+    void logScalar(const std::string& name, double value);
+
+    enum class Level { Info, Warning, Error };
+    // A line in the event log, at the current time.
+    void logEvent(const std::string& text, Level level = Level::Info);
 
 private:
     struct Impl;                    // holds the Rerun recording, defined in the .cpp

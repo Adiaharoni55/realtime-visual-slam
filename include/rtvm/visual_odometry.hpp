@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -56,6 +57,20 @@ struct TrackStats {
     bool loop_inconsistent = false;                 // PnP verified it, but it disagrees with odometry
 };
 
+// What became of each keypoint of the last frame, matched against the current keyframe.
+enum class KeypointRole : std::uint8_t {
+    Unmatched,   // no match in the keyframe (or no keyframe to match: first frame)
+    Outlier,     // matched, but RANSAC/PnP rejected the match
+    Inlier       // matched and consistent with the PnP pose
+};
+
+// The last frame's keypoints, for visualization. Pixel coordinates are raw (distorted), as
+// detected in the raw image.
+struct FrameKeypoints {
+    std::vector<cv::Point2f> pixels;
+    std::vector<KeypointRole> roles;   // one per pixel
+};
+
 // Size and connectivity of the local map. A point seen by one keyframe only gives
 // bundle adjustment nothing to work with, so the observations per point matter.
 struct MapStats {
@@ -110,6 +125,7 @@ public:
     double baSeconds() const { return ba_seconds_; }     // their total time (s)
     int keyframes() const { return graph_.numNodes(); }
     const TrackStats& lastStats() const { return last_stats_; }
+    const FrameKeypoints& lastKeypoints() const { return last_keypoints_; }
     const PoseGraph& graph() const { return graph_; }
     MapStats mapStats() const;
     const std::vector<LoopRecord>& loops() const { return loops_; }
@@ -159,6 +175,7 @@ private:
 
     // Per-frame records
     TrackStats last_stats_;
+    FrameKeypoints last_keypoints_;                 // read-only record, doesn't affect tracking
     std::vector<FrameAnchor> anchors_;
 
     // associations: (keypoint in the current keyframe, keypoint in the new one) for matches
