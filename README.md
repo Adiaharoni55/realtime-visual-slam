@@ -4,7 +4,8 @@
 
 [![CI](https://github.com/Adiaharoni55/realtime-visual-slam/actions/workflows/ci.yml/badge.svg)](https://github.com/Adiaharoni55/realtime-visual-slam/actions/workflows/ci.yml)
 
-<!-- snap video: drag snap.mp4 into the GitHub editor here (it becomes a user-attachments link). Caption below. -->
+https://github.com/user-attachments/assets/9c9abab4-93c7-4195-bb4a-670ef9240286
+
 *Loop closure on TUM fr2/desk: back at its start, the camera recognizes the place, and the pose graph pulls the drifted path (blue) onto the ground truth (gray). The error drops from 16 cm to 1.5 cm.*
 
 ![The room map of TUM fr1/room in Rerun: obstacles rise to their height, colored by furniture label (red: chairs), walls in teal, an A* path in green for a 14 cm robot, and the narrowest point (magenta ring). Right: the same map from above.](docs/images/fr1_room_map_rerun.png)
