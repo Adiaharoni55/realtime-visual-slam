@@ -46,12 +46,13 @@ slam.save("rtvm", os.path.join(out_dir, "slam.rbl"))
 
 room_map = rrb.Blueprint(
     rrb.Horizontal(
-        # Seen from above at an angle, so the height boxes rise toward the viewer.
+        # Steeply from above (south side), so the height boxes rise toward the viewer and the
+        # bottleneck ring at the narrow passage isn't hidden behind the middle desk.
         rrb.Spatial3DView(
             origin="/world",
             name="3D map",
             eye_controls=rrb.EyeControls3D(
-                position=[0.0, -4.5, 5.5], look_target=[0.0, 0.0, 0.0], eye_up=[0.0, 0.0, 1.0]
+                position=[0.3, -3.0, 6.5], look_target=[0.0, -0.3, 0.0], eye_up=[0.0, 0.0, 1.0]
             ),
             # The raw cloud starts hidden (it covers the map); its eye icon shows it.
             overrides={"world/cloud": rrb.EntityBehavior(visible=False)},
