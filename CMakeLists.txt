@@ -137,15 +137,6 @@ target_link_libraries(rtvm_core
     PRIVATE yaml-cpp::yaml-cpp onnxruntime::onnxruntime
 )
 
-# ---- App: the rtvm command-line program ----
-add_executable(rtvm
-    apps/main.cpp
-)
-
-# ---- Demo: ORB matching between two TUM frames (writes matches.png) ----
-add_executable(rtvm_match_demo apps/match_demo.cpp)
-target_link_libraries(rtvm_match_demo PRIVATE rtvm_core rtvm_warnings rtvm_sanitizers)
-
 # ---- App: run visual odometry over a TUM sequence (writes output/trajectory.txt) ----
 add_executable(rtvm_run_vo apps/run_vo.cpp)
 target_link_libraries(rtvm_run_vo PRIVATE rtvm_core rtvm_warnings rtvm_sanitizers)
@@ -184,18 +175,12 @@ if(RTVM_WITH_RERUN)
         FetchContent_MakeAvailable(rerun_sdk)
     endblock()
 
-    add_executable(rtvm_rerun_demo apps/rerun_demo.cpp apps/ply_reader.cpp)
-    target_link_libraries(rtvm_rerun_demo PRIVATE rtvm_core rerun_sdk rtvm_warnings rtvm_sanitizers)
-    # Rerun's prebuilt library targets a newer macOS (26.5) than our build (26.0), so the
-    # linker prints one warning per object file. Harmless here; silence linker warnings.
-    if(APPLE)
-        target_link_options(rtvm_rerun_demo PRIVATE -Wl,-w)
-    endif()
-
     # run_vo gets the Visualizer and its --viz / --rrd flags (#ifdef RTVM_WITH_RERUN).
     target_sources(rtvm_run_vo PRIVATE apps/visualizer.cpp apps/live_view.cpp apps/ply_reader.cpp)
     target_link_libraries(rtvm_run_vo PRIVATE rerun_sdk)
     target_compile_definitions(rtvm_run_vo PRIVATE RTVM_WITH_RERUN)
+    # Rerun's prebuilt library targets a newer macOS (26.5) than our build (26.0), so the
+    # linker prints one warning per object file. Harmless here; silence linker warnings.
     if(APPLE)
         target_link_options(rtvm_run_vo PRIVATE -Wl,-w)
     endif()
@@ -209,12 +194,9 @@ if(RTVM_WITH_RERUN)
     endif()
 endif()
 
-# The app uses the library (and inherits its PUBLIC include folder)
-target_link_libraries(rtvm PRIVATE rtvm_core)
-
 # Windows finds DLLs next to the program, so copy them there after each build.
 if(WIN32)
-    foreach(app rtvm rtvm_match_demo rtvm_run_vo rtvm_train_vocab rtvm_convert_vocab rtvm_segment_demo rtvm_export_cloud)
+    foreach(app rtvm_run_vo rtvm_train_vocab rtvm_convert_vocab rtvm_segment_demo rtvm_export_cloud)
         add_custom_command(TARGET ${app} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     $<TARGET_RUNTIME_DLLS:${app}> $<TARGET_FILE_DIR:${app}>
@@ -232,7 +214,6 @@ target_compile_options(rtvm_warnings INTERFACE
 )
 
 target_link_libraries(rtvm_core PRIVATE rtvm_warnings)
-target_link_libraries(rtvm      PRIVATE rtvm_warnings)
 
 # ---- Sanitizers (Debug builds only) ----
 # Catch memory bugs (ASan) and undefined behavior (UBSan) at runtime.
@@ -250,7 +231,6 @@ if(RTVM_SANITIZERS AND NOT MSVC AND CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 
 target_link_libraries(rtvm_core PRIVATE rtvm_sanitizers)
-target_link_libraries(rtvm      PRIVATE rtvm_sanitizers)
 
 # ---- Unit tests ----
 option(RTVM_BUILD_TESTS "Build unit tests" ON)

@@ -178,7 +178,6 @@ cd realtime-visual-slam
 cmake --preset debug             # configure; vcpkg installs dependencies on first run
 cmake --build --preset debug     # build
 ctest --test-dir build/debug --output-on-failure   # run unit tests
-./build/debug/rtvm               # run the app
 ```
 
 Use the `release` preset for optimized builds. Debug builds run with AddressSanitizer and UndefinedBehaviorSanitizer.
@@ -204,7 +203,7 @@ The `data/` folder is not tracked by Git.
 realtime-visual-slam/
 ├── include/rtvm/   # Public headers
 ├── src/            # Library implementation
-├── apps/           # Programs: rtvm_run_vo, rtvm_export_cloud (maps), rtvm_train_vocab, rtvm_convert_vocab, rtvm_segment_demo, rtvm_match_demo, rtvm
+├── apps/           # Programs: rtvm_run_vo, rtvm_export_cloud (maps), rtvm_train_vocab, rtvm_convert_vocab, rtvm_segment_demo
 ├── tests/          # Unit tests and small test fixtures
 ├── configs/        # Camera parameters (YAML)
 ├── scripts/        # Python helpers (model export, plotting, evaluation)
