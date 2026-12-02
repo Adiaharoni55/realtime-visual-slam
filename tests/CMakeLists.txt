@@ -19,6 +19,7 @@ add_executable(rtvm_tests
     test_occupancy_grid.cpp
     test_walls.cpp
     test_planning.cpp
+    test_timing.cpp
 )
 
 # Tests use our library + GoogleTest (gtest_main provides main())

@@ -34,6 +34,7 @@ struct VoParams {
     int ba_min_observations = 20;                   // a window keyframe with fewer observations in
                                                     // the problem is fixed, not free (else degenerate)
     double ba_depth_noise = 0.01;                   // depth sigma = this * z^2 (see BundleAdjuster)
+    int ceres_threads = 1;                          // CPU threads for local BA and the pose graph
 };
 
 // True if a loop's measured relative pose agrees with odometry's prediction within a tolerance
@@ -55,6 +56,15 @@ struct TrackStats {
     int loop_inliers = 0;                           // PnP inliers when verifying the candidate
     bool loop_accepted = false;                     // true if the loop edge was added
     bool loop_inconsistent = false;                 // PnP verified it, but it disagrees with odometry
+
+    // Where the time went inside track(), in milliseconds (0 for stages that didn't run).
+    double ms_orb = 0.0;                            // ORB detection
+    double ms_match = 0.0;                          // matching against the current keyframe
+    double ms_pnp = 0.0;                            // PnP + RANSAC
+    double ms_keyframe = 0.0;                       // keyframe bookkeeping (graph, map points)
+    double ms_loop_detect = 0.0;                    // BoW query + adding to the database
+    double ms_loop_verify = 0.0;                    // matching + PnP against the loop candidate
+    double ms_ba = 0.0;                             // local bundle adjustment
 };
 
 // What became of each keypoint of the last frame, matched against the current keyframe.
@@ -131,7 +141,7 @@ public:
     // Tracking state isn't updated.
     void optimize() {
         graph_.refreshChainEdges();
-        graph_.optimize();
+        graph_.optimize(params_.ceres_threads);
     }
 
     // Getters

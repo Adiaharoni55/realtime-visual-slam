@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -15,6 +16,7 @@
 #include "rtvm/tum_dataset.hpp"
 #include "rtvm/visual_odometry.hpp"
 #include "rtvm/segmentation.hpp"
+#include "rtvm/timing.hpp"
 
 #ifdef RTVM_WITH_RERUN
 #include "live_view.hpp"
@@ -27,7 +29,8 @@ void printUsage(const char* program) {
               << " <TUM folder> <camera yaml>"
               << " [max_translation_m] [max_rotation_deg] [min_inliers]"
               << " [--vocab <file>] [--ba]"
-              << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>] [--viz-light]\n";
+              << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>] [--viz-light]"
+              << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]\n";
 }
 
 }  // namespace
@@ -45,6 +48,10 @@ int main(int argc, char** argv) {
                               // recordings to publish
     std::string rrd_path;     // --rrd: save the run as a Rerun recording instead
     std::string cloud_path;   // --cloud: with --viz/--rrd, show this PLY (world frame) as backdrop
+    // Threads inside the libraries (each task gets faster, but they still run one after another):
+    int ceres_threads = 4;    // --ceres-threads: local BA and the pose graph (4: BA p95 111 -> 63 ms)
+    int ort_threads = 0;      // --ort-threads: segmentation, 0 = ONNX Runtime's default
+    int cv_threads = -1;      // --cv-threads: OpenCV's parallel loops, -1 = OpenCV's default
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--vocab") {
@@ -77,6 +84,15 @@ int main(int argc, char** argv) {
                 return 1;
             }
             cloud_path = argv[++i];
+        } else if (arg == "--ceres-threads" || arg == "--ort-threads" || arg == "--cv-threads") {
+            if (i + 1 >= argc) {   // no number after the flag
+                printUsage(argv[0]);
+                return 1;
+            }
+            const int n = std::stoi(argv[++i]);
+            if (arg == "--ceres-threads") ceres_threads = n;
+            else if (arg == "--ort-threads") ort_threads = n;
+            else cv_threads = n;
         } else if (arg == "--ba") {
             local_ba = true;          // a flag: no value follows
         } else if (arg == "--viz") {
@@ -126,6 +142,12 @@ int main(int argc, char** argv) {
     if (positional.size() > 3) params.max_rotation_deg = std::stod(positional[3]);
     if (positional.size() > 4) params.min_inliers      = std::stoi(positional[4]);
     params.local_ba = local_ba;
+    params.ceres_threads = ceres_threads;
+    if (cv_threads >= 0) cv::setNumThreads(cv_threads);   // 0 or 1: OpenCV runs single-threaded
+
+    std::cout << "Threads: Ceres " << ceres_threads << ", ONNX Runtime "
+              << (ort_threads > 0 ? std::to_string(ort_threads) : "default") << ", OpenCV "
+              << cv::getNumThreads() << '\n';
 
     std::cout << "Keyframe thresholds: " << params.max_translation << " m, "
               << params.max_rotation_deg << " deg, " << params.min_inliers << " inliers\n";
@@ -164,7 +186,8 @@ int main(int argc, char** argv) {
     std::unique_ptr<rtvm::PersonSegmenter> segmenter;
     if (!mask_path.empty()) {
         std::cout << "Masking people with " << mask_path << '\n';
-        segmenter = std::make_unique<rtvm::PersonSegmenter>(mask_path);
+        segmenter = std::make_unique<rtvm::PersonSegmenter>(mask_path, /*use_coreml=*/false,
+                                                            ort_threads);
     }
     const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
 
@@ -182,41 +205,63 @@ int main(int argc, char** argv) {
 #endif
 
     csv << std::fixed << std::setprecision(6);
-    csv << "timestamp,matches,inliers,success,new_keyframe,loop_candidate,loop_score,loop_inliers,loop_accepted,rejected,masked,loop_inconsistent\n";
+    csv << "timestamp,matches,inliers,success,new_keyframe,loop_candidate,loop_score,loop_inliers,loop_accepted,rejected,masked,loop_inconsistent"
+        // Where the frame's time went (ms). ms_total is the whole frame: every stage below,
+        // plus whatever isn't timed separately. ms_track holds ms_orb ... ms_ba.
+        << ",ms_load,ms_segment,ms_track,ms_orb,ms_match,ms_pnp,ms_keyframe,ms_loop_detect"
+           ",ms_loop_verify,ms_ba,ms_viz,ms_total\n";
 
     auto start = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < frames.size(); ++i) {
-        cv::Mat gray = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_GRAYSCALE);
-        cv::Mat depth = cv::imread(dir + "/" + frames[i].depth_path, cv::IMREAD_UNCHANGED);
+        const auto frame_start = std::chrono::steady_clock::now();   // for ms_total
+        double ms_load = 0.0, ms_segment = 0.0, ms_track = 0.0, ms_viz = 0.0;
 
-        // The color image, only if something needs it (masking or the viewer).
-        cv::Mat color;
-        bool need_color = static_cast<bool>(segmenter);
+        cv::Mat gray, depth, color;
+        {
+            rtvm::ScopedTimer timer(ms_load);
+            gray = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_GRAYSCALE);
+            depth = cv::imread(dir + "/" + frames[i].depth_path, cv::IMREAD_UNCHANGED);
+
+            // The color image, only if something needs it (masking or the viewer).
+            bool need_color = static_cast<bool>(segmenter);
 #ifdef RTVM_WITH_RERUN
-        need_color = need_color || live_view;
+            need_color = need_color || live_view;
 #endif
-        if (need_color) {
-            color = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_COLOR);
+            if (need_color) {
+                color = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_COLOR);
+            }
         }
 
-        // Processing time of this frame: masking + tracking (not loading or visualization).
-        const auto frame_start = std::chrono::steady_clock::now();
         cv::Mat static_mask;   // empty = features everywhere
         cv::Mat person;        // 255 = masked person (dilated), empty without --mask
         double masked = 0.0;   // fraction of the image that is masked
         if (segmenter) {
+            rtvm::ScopedTimer timer(ms_segment);
             person = segmenter->segment(color);               // 255 = person
             cv::dilate(person, person, kernel);               // cover the edges too
             static_mask = 255 - person;                       // 255 = static background
             masked = 1.0 - static_cast<double>(cv::countNonZero(static_mask)) / static_mask.total();
         }
-        rtvm::Pose pose = vo.track(gray, depth, static_mask);
-        // Only the viewer uses it (unused in builds without Rerun).
-        [[maybe_unused]] const double frame_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                      frame_start).count();
+        rtvm::Pose pose;
+        {
+            rtvm::ScopedTimer timer(ms_track);
+            pose = vo.track(gray, depth, static_mask);
+        }
 
         const auto& s = vo.lastStats();
+        trajectory.push_back({frames[i].timestamp, pose});
+
+#ifdef RTVM_WITH_RERUN
+        if (live_view) {
+            rtvm::ScopedTimer timer(ms_viz);
+            // Processing time shown in the viewer: masking + tracking (not loading or the viewer).
+            live_view->addFrame(static_cast<int>(i) + start_frame, frames[i], color, person, pose,
+                                vo, ms_segment + ms_track);
+        }
+#endif
+        const double ms_total = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - frame_start).count();
+
         double timestamp = frames[i].timestamp;
         csv << timestamp        << ','
             << s.matches        << ','
@@ -229,16 +274,19 @@ int main(int argc, char** argv) {
             << s.loop_accepted  << ','
             << s.rejected       << ','
             << masked           << ','
-            << s.loop_inconsistent << '\n';
-
-        trajectory.push_back({timestamp, pose});
-
-#ifdef RTVM_WITH_RERUN
-        if (live_view) {
-            live_view->addFrame(static_cast<int>(i) + start_frame, frames[i], color, person, pose,
-                                vo, frame_ms);
-        }
-#endif
+            << s.loop_inconsistent << ','
+            << ms_load          << ','
+            << ms_segment       << ','
+            << ms_track         << ','
+            << s.ms_orb         << ','
+            << s.ms_match       << ','
+            << s.ms_pnp         << ','
+            << s.ms_keyframe    << ','
+            << s.ms_loop_detect << ','
+            << s.ms_loop_verify << ','
+            << s.ms_ba          << ','
+            << ms_viz           << ','
+            << ms_total         << '\n';
 
         if (i % 100 == 0) {
             std::cout << "Frame " << i << " / " << frames.size() << '\n';
@@ -269,7 +317,12 @@ int main(int argc, char** argv) {
     if (vo.loopEdges() > 0) {
         std::cout << "Optimizing pose graph...\n";
         const rtvm::PoseGraph before = vo.graph();   // for the viewer's before/after
-        vo.optimize();
+        double ms_optimize = 0.0;
+        {
+            rtvm::ScopedTimer timer(ms_optimize);
+            vo.optimize();
+        }
+        std::cout << "Pose graph optimization: " << ms_optimize << " ms (once, after the last frame)\n";
 #ifdef RTVM_WITH_RERUN
         if (live_view) live_view->showFinalCorrection(vo, before);
 #endif

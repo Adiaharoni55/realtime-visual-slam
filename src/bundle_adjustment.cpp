@@ -122,7 +122,7 @@ void BundleAdjuster::addObservation(int pose_id, int point_id, const Eigen::Vect
     observations_.push_back(Observation{pose_id, point_id, pixel, depth});
 }
 
-void BundleAdjuster::optimize(double huber_delta) {
+void BundleAdjuster::optimize(double huber_delta, int num_threads) {
     // Nothing to optimize without observations (and Ceres can't handle an empty problem).
     if (observations_.empty()) {
         return;
@@ -168,6 +168,7 @@ void BundleAdjuster::optimize(double huber_delta) {
         options.sparse_linear_algebra_library_type != ceres::NO_SPARSE
             ? ceres::SPARSE_SCHUR
             : ceres::DENSE_SCHUR;
+    options.num_threads = num_threads;
     options.logging_type = ceres::SILENT;
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);

@@ -11,6 +11,7 @@
 
 #include "rtvm/motion.hpp"
 #include "rtvm/bundle_adjustment.hpp"
+#include "rtvm/timing.hpp"
 
 namespace rtvm {
 
@@ -66,8 +67,13 @@ void VisualOdometry::setKeyframe(FrameFeatures&& features, const cv::Mat& depth,
 
     // Ask for an older look-alike before adding this keyframe, so it can't find itself.
     if (loop_detector_) {
-        std::optional<LoopCandidate> candidate = loop_detector_->query(features.descriptors);
+        std::optional<LoopCandidate> candidate;
+        {
+            ScopedTimer timer(last_stats_.ms_loop_detect);
+            candidate = loop_detector_->query(features.descriptors);
+        }
         if (candidate) {
+            ScopedTimer timer(last_stats_.ms_loop_verify);
             const int c = candidate->keyframe_id;
             last_stats_.loop_candidate = c;
             last_stats_.loop_score     = candidate->score;
@@ -91,63 +97,75 @@ void VisualOdometry::setKeyframe(FrameFeatures&& features, const cv::Mat& depth,
                 }
             }
         }
+        ScopedTimer timer(last_stats_.ms_loop_detect);   // adds to the query's time above
         loop_detector_->add(features.descriptors);
     }
 
-    const int prev_id = keyframe_id_;   // the keyframe the associations come from
-    keyframe_id_ = id;
+    // Keyframe bookkeeping: store its data, continue and create map points.
+    {
+        ScopedTimer timer(last_stats_.ms_keyframe);
+        const int prev_id = keyframe_id_;   // the keyframe the associations come from
+        keyframe_id_ = id;
 
-    // make kf and push
-    Keyframe kf;
-    kf.features = std::move(features);
-    kf.depth = depth.clone();
-    std::vector<cv::Point2f> points;
-    cv::KeyPoint::convert(kf.features.keypoints, points);     // keypoints → plain (x, y) pixels
-    kf.undistorted = undistortPixels(points, camera_);        // undistorted pixel per keypoint
-    kf.map_point.assign(kf.features.keypoints.size(), -1);    // no map point yet for any keypoint
-    kf.path_length = path;
-    keyframes_.push_back(std::move(kf));
-    keyframe_pose_ = pose_;
-    has_keyframe_ = true;
+        // make kf and push
+        Keyframe kf;
+        kf.features = std::move(features);
+        kf.depth = depth.clone();
+        std::vector<cv::Point2f> points;
+        cv::KeyPoint::convert(kf.features.keypoints, points);     // keypoints → plain (x, y) pixels
+        kf.undistorted = undistortPixels(points, camera_);        // undistorted pixel per keypoint
+        kf.map_point.assign(kf.features.keypoints.size(), -1);    // no map point yet for any keypoint
+        kf.path_length = path;
+        keyframes_.push_back(std::move(kf));
+        keyframe_pose_ = pose_;
+        has_keyframe_ = true;
 
-    Keyframe& new_kf = keyframes_[id];
+        Keyframe& new_kf = keyframes_[id];
 
-    // Continue existing points: a keypoint PnP matched to a previous-keyframe keypoint
-    // that already has a map point is another observation of that same point.
-    for (const auto& [old_kp, new_kp] : associations) {
-        const int m = keyframes_[prev_id].map_point[old_kp];
-        if (m == -1) continue;                         // the old keypoint has no map point
-        if (new_kf.map_point[new_kp] != -1) continue;  // already linked (two old keypoints
-                                                    // matched the same new one)
-        map_points_[m].observations.emplace_back(id, new_kp);
-        new_kf.map_point[new_kp] = m;
+        // Continue existing points: a keypoint PnP matched to a previous-keyframe keypoint
+        // that already has a map point is another observation of that same point.
+        for (const auto& [old_kp, new_kp] : associations) {
+            const int m = keyframes_[prev_id].map_point[old_kp];
+            if (m == -1) continue;                         // the old keypoint has no map point
+            if (new_kf.map_point[new_kp] != -1) continue;  // already linked (two old keypoints
+                                                           // matched the same new one)
+            map_points_[m].observations.emplace_back(id, new_kp);
+            new_kf.map_point[new_kp] = m;
+        }
+
+        // Create new points: every keypoint that's still unlinked and has a depth reading
+        // becomes a new map point, placed in the world with this keyframe's pose.
+        for (int k = 0; k < static_cast<int>(new_kf.map_point.size()); ++k) {
+            if (new_kf.map_point[k] != -1) continue;       // linked in ①
+            const std::optional<double> d = depthAt(new_kf.depth, new_kf.features.keypoints[k].pt);
+            if (!d) continue;                              // no depth here: can't place it in 3D
+            const Eigen::Vector3d X_cam = camera_.backproject(new_kf.undistorted[k], *d);
+            new_kf.map_point[k] = static_cast<int>(map_points_.size());   // the new point's id
+            map_points_.push_back(MapPoint{pose_ * X_cam, {{id, k}}});
+        }
+
+        // Everything stored per keyframe must have one entry per graph node, or an id would
+        // point to the wrong keyframe's data.
+        const int n = graph_.numNodes();
+        if (static_cast<int>(keyframes_.size()) != n ||
+            (loop_detector_ && loop_detector_->size() != n)) {
+            throw std::logic_error("VisualOdometry: keyframe data and graph ids out of sync");
+        }
     }
 
-    // Create new points: every keypoint that's still unlinked and has a depth reading
-    // becomes a new map point, placed in the world with this keyframe's pose.
-    for (int k = 0; k < static_cast<int>(new_kf.map_point.size()); ++k) {
-        if (new_kf.map_point[k] != -1) continue;       // linked in ①
-        const std::optional<double> d = depthAt(new_kf.depth, new_kf.features.keypoints[k].pt);
-        if (!d) continue;                              // no depth here: can't place it in 3D
-        const Eigen::Vector3d X_cam = camera_.backproject(new_kf.undistorted[k], *d);
-        new_kf.map_point[k] = static_cast<int>(map_points_.size());   // the new point's id
-        map_points_.push_back(MapPoint{pose_ * X_cam, {{id, k}}});
+    if (params_.local_ba) {
+        ScopedTimer timer(last_stats_.ms_ba);
+        localBundleAdjust();
     }
-
-    // Everything stored per keyframe must have one entry per graph node, or an id would
-    // point to the wrong keyframe's data.
-    const int n = graph_.numNodes();
-    if (static_cast<int>(keyframes_.size()) != n ||
-        (loop_detector_ && loop_detector_->size() != n)) {
-        throw std::logic_error("VisualOdometry: keyframe data and graph ids out of sync");
-    }
-
-    if (params_.local_ba) localBundleAdjust();
 }
 
 Pose VisualOdometry::track(const cv::Mat& gray, const cv::Mat& depth, const cv::Mat& static_mask) {
-    FrameFeatures current = detectOrb(gray, static_mask);
-    last_stats_ = TrackStats{};
+    last_stats_ = TrackStats{};   // first: the timers below add to it
+    FrameFeatures current;
+    {
+        ScopedTimer timer(last_stats_.ms_orb);
+        current = detectOrb(gray, static_mask);
+    }
 
     // Record the keypoints (before `current` is moved into a keyframe); roles are filled in
     // once matching and PnP have run.
@@ -165,9 +183,16 @@ Pose VisualOdometry::track(const cv::Mat& gray, const cv::Mat& depth, const cv::
         const FrameFeatures& kf_features = kf.features;
         const cv::Mat& kf_depth = kf.depth;
 
-        std::vector<cv::DMatch> matches = matchFeatures(kf_features, current);
-        MotionEstimate est = estimateMotion(kf_features, current, matches,
-                                            kf_depth, camera_);
+        std::vector<cv::DMatch> matches;
+        {
+            ScopedTimer timer(last_stats_.ms_match);
+            matches = matchFeatures(kf_features, current);
+        }
+        MotionEstimate est;
+        {
+            ScopedTimer timer(last_stats_.ms_pnp);
+            est = estimateMotion(kf_features, current, matches, kf_depth, camera_);
+        }
 
         last_stats_.inliers = static_cast<int>(est.inliers.size());
         last_stats_.matches = static_cast<int>(matches.size());
@@ -334,7 +359,7 @@ void VisualOdometry::localBundleAdjust() {
             ba.addObservation(kf_to_ba.at(kf), j, k.undistorted[kp], depth);
         }
     }
-    ba.optimize();
+    ba.optimize(2.0, params_.ceres_threads);
 
     // 6. Write back: free poses to the graph, points to the map, then the current state.
     for (int i = 0; i < static_cast<int>(kf_ids.size()); ++i) {

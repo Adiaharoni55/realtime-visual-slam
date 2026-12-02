@@ -36,9 +36,11 @@ cv::Mat personMaskFromLogits(const float* logits, int classes, int height, int w
 // Finds people in an image with a segmentation network (DeepLabV3 + MobileNetV3, ONNX).
 class PersonSegmenter {
 public:
-    // Loads the model. use_coreml: run on Apple's Core ML. Throws std::runtime_error if the
-    // file doesn't exist.
-    explicit PersonSegmenter(const std::string& model_path, bool use_coreml = false);
+    // Loads the model. use_coreml: run on Apple's Core ML. num_threads: CPU threads ONNX Runtime
+    // may use inside one inference (intra-op), 0 = its default (one per physical core).
+    // Throws std::runtime_error if the file doesn't exist.
+    explicit PersonSegmenter(const std::string& model_path, bool use_coreml = false,
+                             int num_threads = 0);
     ~PersonSegmenter();
 
     // Returns a CV_8U class map of the image's size: each pixel's Pascal VOC class (0-20).

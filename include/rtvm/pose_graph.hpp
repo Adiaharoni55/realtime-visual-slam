@@ -28,7 +28,8 @@ public:
     void addEdge(int from, int to, const Pose& measured, bool loop = false);
 
     // Adjusts all poses to agree with all edges as well as possible; node 0 stays fixed.
-    void optimize();
+    // num_threads: CPU threads Ceres may use (for evaluating residuals and Jacobians).
+    void optimize(int num_threads = 1);
 
     // Returns the current pose of a node (optimized, once optimize() has run).
     // Throws if the id doesn't exist.

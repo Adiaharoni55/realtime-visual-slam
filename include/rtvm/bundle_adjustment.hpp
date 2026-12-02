@@ -47,7 +47,8 @@ public:
 
     // Adjusts all non-fixed poses and all observed points to minimize the reprojection errors.
     // Huber loss: quadratic up to huber_delta pixels, linear beyond, so outliers count less.
-    void optimize(double huber_delta = 2.0);
+    // num_threads: CPU threads Ceres may use (for evaluating residuals and Jacobians).
+    void optimize(double huber_delta = 2.0, int num_threads = 1);
 
     // The current pose / point (optimized, once optimize() has run).
     // Throw std::out_of_range for an id that doesn't exist.

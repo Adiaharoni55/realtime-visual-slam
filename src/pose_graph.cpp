@@ -89,7 +89,7 @@ Pose PoseGraph::pose(int id) const {
     return res;
 }
 
-void PoseGraph::optimize() {
+void PoseGraph::optimize(int num_threads) {
     // Nothing to optimize without edges (and Ceres can't handle an empty problem).
     if (edges_.empty()) {
         return;
@@ -128,6 +128,7 @@ void PoseGraph::optimize() {
     options.sparse_linear_algebra_library_type != ceres::NO_SPARSE
         ? ceres::SPARSE_NORMAL_CHOLESKY
         : ceres::DENSE_QR;
+    options.num_threads = num_threads;
     options.logging_type = ceres::SILENT;
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
