@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import onnxruntime as ort
 import torch
@@ -25,6 +27,9 @@ weights = DeepLabV3_MobileNet_V3_Large_Weights.DEFAULT
 model = deeplabv3_mobilenet_v3_large(weights=weights)
 wrapped = OutOnly(model).eval()
 
+os.makedirs("models", exist_ok=True)
+os.makedirs("output", exist_ok=True)
+
 # 2. Export to ONNX (dummy input 1x3x480x640: one RGB image at TUM's resolution)
 dummy = torch.zeros(1, 3, 480, 640)
 torch.onnx.export(wrapped, dummy, MODEL_PATH,
@@ -32,8 +37,14 @@ torch.onnx.export(wrapped, dummy, MODEL_PATH,
                   opset_version=18, external_data=False)
 print("Saved", MODEL_PATH)
 
-# 3. Preprocess the real image exactly as the model expects
-image = np.array(Image.open(IMAGE_PATH).convert("RGB"))              # 480x640x3, 0-255
+# 3. Preprocess the real image exactly as the model expects (without the fr3 sequence: a random
+#    image, which still checks that PyTorch and ONNX Runtime agree)
+have_image = os.path.exists(IMAGE_PATH)
+if have_image:
+    image = np.array(Image.open(IMAGE_PATH).convert("RGB"))          # 480x640x3, 0-255
+else:
+    print(IMAGE_PATH, "not found: checking on a random image instead")
+    image = np.random.default_rng(0).integers(0, 256, (480, 640, 3), dtype=np.uint8)
 x = image.astype(np.float32) / 255.0
 x = (x - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
 x = torch.from_numpy(x.transpose(2, 0, 1)).unsqueeze(0)              # 1x3x480x640
@@ -49,7 +60,9 @@ classes_onnx = out_onnx.argmax(axis=1)[0]
 print("Max absolute difference:", np.abs(out_torch - out_onnx).max())
 print("Same class: %.4f%% of pixels" % (100.0 * (classes_torch == classes_onnx).mean()))
 
-# 5. Overlay the person mask in red
+# 5. Overlay the person mask in red (on the real image only)
+if not have_image:
+    raise SystemExit(0)
 mask = classes_onnx == PERSON_CLASS
 print("Person pixels: %.1f%%" % (100.0 * mask.mean()))
 overlay = image.copy()

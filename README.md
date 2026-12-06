@@ -32,7 +32,7 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 | Room map vs. motion-capture map (fr1/room) | Occupied cells IoU 0.91 within 5 cm; walls 10.6 cm / 1.2° |
 | Real time (fr2/desk, BA + loop closure) | 50 → 120 FPS, worst pause 128 → 15 ms, same ATE |
 | With masking, simulated 30 FPS camera (fr3) | 23 FPS tracked, 20% of frames dropped, 86 ms latency |
-| Tested and reproducible | 181 unit tests; CI on Linux, macOS and Windows, plus ThreadSanitizer; one Docker command for the ATE tables |
+| Tested | 181 unit tests; CI on Linux, macOS and Windows, plus ThreadSanitizer; a Docker image that runs the tracking table |
 
 ## Quick start
 
@@ -49,18 +49,18 @@ cd ..
 
 Other sequences come from the [TUM download page](https://cvg.cit.tum.de/data/datasets/rgbd-dataset/download) the same way (`freiburg2/rgbd_dataset_freiburg2_desk.tgz`, ...). The results below use fr1/xyz, fr1/desk, fr1/room and fr2/desk, plus the fr3 sequences walking_xyz, sitting_xyz and structure_texture_far for dynamic scenes.
 
-**2a. With Docker** (nothing else to install; the first build compiles OpenCV and Ceres, ~30–60 min, and runs the unit tests):
+**2a. With Docker** ([Docker Desktop](https://www.docker.com/products/docker-desktop/), or colima on a Mac; nothing else to install). The first build compiles OpenCV and Ceres, 15–60 min depending on the machine, and runs the unit tests:
 
 ```bash
 docker build -t rtvm .
-# The vocabulary. One sequence works; for the README's exact numbers, train on fr1/xyz, fr1/desk and fr1/room
+# The vocabulary. One sequence works; the README's numbers use fr1/xyz, fr1/desk and fr1/room
 docker run --rm --entrypoint rtvm_train_vocab -v "$PWD/data:/data" -v "$PWD/models:/models" rtvm \
     /models/orb_vocab.bin /data/rgbd_dataset_freiburg1_xyz
 # Run the four configurations of the tracking table and compare with this README
 docker run --rm -v "$PWD/data:/data" -v "$PWD/models:/models" -v "$PWD/output:/output" rtvm fr1_xyz
 ```
 
-The last argument can be `fr1_xyz`, `fr1_desk`, `fr2_desk`, `fr1_room`, `fr3_walking` or `all` (every sequence found in `data/`). The data and models are mounted, never copied into the image.
+The last argument can be `fr1_xyz`, `fr1_desk`, `fr2_desk`, `fr1_room`, `fr3_walking` or `all` (every sequence found in `data/`). The data and models are mounted, never copied into the image. Linux results differ slightly from this README's macOS numbers: see [Reproducibility](#reproducibility).
 
 **2b. Native build.** Needs a C++17 compiler (Clang, GCC or MSVC), CMake ≥ 3.25, Ninja, [vcpkg](https://github.com/microsoft/vcpkg) with `VCPKG_ROOT` set (on macOS also `brew install pkg-config`), and `pip install evo` for the evaluation. vcpkg builds the dependencies on the first configure.
 
@@ -72,7 +72,7 @@ ctest --test-dir build/release --output-on-failure
 evo_ape tum data/rgbd_dataset_freiburg1_xyz/groundtruth.txt output/trajectory.txt --align
 ```
 
-**Optional: the segmentation model** (for `--mask` and the map's furniture labels): `pip install torch torchvision onnx onnxruntime pillow` and `python scripts/export_segmentation.py` write `models/deeplabv3_mobilenet.onnx`.
+**Optional: the segmentation model** (for `--mask` and the map's furniture labels): `pip install torch torchvision onnx onnxruntime pillow`, then `python scripts/export_segmentation.py` writes `models/deeplabv3_mobilenet.onnx` (44 MB) and checks it against PyTorch.
 
 ## Usage
 
@@ -101,7 +101,7 @@ The fastest configuration: `--ba --vocab models/orb_vocab.bin --pipeline --backe
 
 ### Room map: `rtvm_export_cloud`
 
-Builds the top-down occupancy map from the depth images and a trajectory (by default the motion-capture poses; `--poses output/trajectory.txt` for SLAM's own, after aligning it with `evo_traj`):
+Builds the top-down occupancy map from the depth images and the camera poses (by default the sequence's motion-capture poses; `--compare-poses` also builds the map from SLAM's trajectory and compares the two, see [docs/reproduce.md](docs/reproduce.md#occupancy-map)). The example needs the fr1/room sequence; `--segment` (furniture labels) is optional:
 
 ```bash
 ./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
@@ -109,14 +109,14 @@ Builds the top-down occupancy map from the depth images and a trajectory (by def
     --robot-radius 0.14 --path -1.05 0.63 1.4 -0.7 --grid-scale 5 --out output/room_cloud.ply
 ```
 
-This writes the map image (labels, walls, an A\* path between two floor points in meters) and a colored point cloud; `--rrd <file>` also records the map in 3D. The commands behind every table and image are in [docs/reproduce.md](docs/reproduce.md).
+This writes the map images (`output/map*.png`: grid, labels, walls, an A\* path between two floor points given in meters) and a colored point cloud; with the Rerun build, `--rrd <file>` also records the map in 3D. The commands behind every table and image are in [docs/reproduce.md](docs/reproduce.md).
 
 ## How it works
 
 - **Tracking:** ORB features (outside the person mask) matched to the current keyframe; PnP + RANSAC on depth-backprojected points gives the pose in metric scale. A new keyframe after 5 cm, 5° or too few inliers; a sanity check rejects impossible jumps.
-- **Local bundle adjustment:** the newest 10 keyframes and their map points (Ceres, Huber loss, reprojection and depth residuals), solved on a background thread on a copy of the window.
+- **Local bundle adjustment:** the newest 10 keyframes and their map points (Ceres, Huber loss, reprojection and depth residuals), optionally solved on a background thread on a copy of the window.
 - **Loop closure:** an ORB vocabulary trained with DBoW2 (own tool, binary format), bag-of-words place recognition, PnP verification, a consistency check against odometry, and an SE(3) pose graph.
-- **Person masking:** DeepLabV3-MobileNetV3 exported to ONNX (max difference to PyTorch 1.6e-5) and run from C++ with ONNX Runtime. No keypoints inside the dilated person mask; the same class map labels the room map.
+- **Person masking:** DeepLabV3-MobileNetV3 exported to ONNX (max difference to PyTorch 1.6e-5) and run from C++ with ONNX Runtime. No keypoints inside the dilated person mask; the same model labels the furniture in the room map.
 - **Occupancy map:** floor plane by sequential RANSAC, a log-odds grid with ray casting, furniture labels from per-frame votes, heights, Manhattan walls, A\* paths with the robot's radius, and a cell-by-cell comparison of two maps (IoU).
 - **Real-time threads:** loading, segmentation and tracking as a pipeline over bounded queues; bundle adjustment on a background thread (snapshot, solve, apply); a simulated camera that drops the oldest frame when it can't keep up.
 - **Visualization:** live or recorded in Rerun: camera image with keypoint roles and mask, trajectory against ground truth, keyframes, map points, loop edges, plots, and the loop-closure correction animated.
@@ -139,7 +139,7 @@ All on [TUM RGB-D](https://cvg.cit.tum.de/data/datasets/rgbd-dataset), release b
 
 \* in the ORB vocabulary's training set; fr2/desk is held out.
 
-Loop closure alone cuts the error by 2.9× on fr2/desk and 3.1× on fr1/room (3.3× there with BA). PnP verification rejected all 12 false loop candidates on fr1/room. On a scene with repeating texture (fr3/structure_texture_far), one false loop still passed with 51 inliers and pushed ATE to 41.7 cm; a consistency check against odometry now rejects it, without rejecting any loop on the four sequences above. BA and loop closure don't simply add up: combined, they're worse than loop closure alone on fr2/desk, because the pose graph weights all edges equally.
+Loop closure alone cuts the error by 2.9× on fr2/desk and 3.1× on fr1/room (3.3× there with BA). PnP verification rejected all 12 false loop candidates on fr1/room. On a scene with repeating texture (fr3/structure_texture_far), one false loop still passed with 51 inliers and pushed ATE to 41.7 cm; a consistency check against odometry now rejects it, without rejecting any loop on the four sequences above. BA and loop closure don't simply add up: combined, they're worse than loop closure alone on fr2/desk, most likely because the pose graph weights all edges equally.
 
 ![Accepted loop candidates on the true path of fr2/desk](docs/images/fr2_desk_loop_pairs.png)
 ![fr2/desk with loop closure: the loop closes](docs/images/fr2_desk_map_loop.png)
@@ -190,7 +190,7 @@ The errors are mostly one-cell shifts: the SLAM map is rotated by about 2°.
 
 ### Visualization
 
-Every run can be watched live in Rerun or saved as a recording. The three recordings at the top of this page open in the browser, each in its own layout: the 3D scene, the camera image with keypoints and the person mask, the trajectory against ground truth, an event log and plots for SLAM; the map in 3D and 2D for the room.
+With the Rerun build, any run can be watched live or saved as a recording. The three recordings at the top of this page open in the browser, each in its own layout: the 3D scene, the camera image with keypoints and the person mask, the trajectory against ground truth, an event log and plots for SLAM; the map in 3D and 2D for the room.
 
 | Recording | Frames | What it shows |
 | --- | --- | --- |
@@ -198,7 +198,7 @@ Every run can be watched live in Rerun or saved as a recording. The three record
 | [fr3/walking_xyz](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr3_walking.rrd) | 827 | people masked out; tracking fails in frames 150–400 while the camera faces the ceiling |
 | [fr1/room (map)](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr1_room_map.rrd) | 137 used | labels, heights, walls, an A\* path and the narrowest point |
 
-At each loop closure, a copy of the pose graph is optimized and the correction is animated; tracking itself is unchanged (identical trajectories with and without the viewer). Logging takes under 1 ms per frame: the live viewer runs at 82 FPS on fr2/desk with every thread on. Published recordings are compacted from 288 to 40 MB (fr2/desk) by logging images every 4th frame at half size. What to look for in each: [tour of the recordings](docs/tour.md).
+At each loop closure, a copy of the pose graph is optimized and the correction is animated; tracking itself is unchanged (identical trajectories with and without the viewer). Logging takes under 1 ms per frame: the live viewer runs at 82 FPS on fr2/desk with every thread on. Published recordings are compacted from 288 to 40 MB (fr2/desk), mainly by logging images every 4th frame at half size. What to look for in each: [tour of the recordings](docs/tour.md).
 
 ### Real-time performance
 
@@ -217,15 +217,15 @@ Each frame moves through the pipeline's threads and is never shared; bundle adju
 
 ### Reproducibility
 
-The Docker image reproduces the tracking table on Linux with one command ([Quick start](#quick-start)), for arm64 and x86-64. Linux and macOS are each deterministic, but they don't give identical single runs: compiler rounding differences flip a few RANSAC inlier decisions, and the trajectories drift apart. With loop closure, the difference is up to 0.7 cm (fr2/desk: 6.13 ± 0.03 cm on macOS, 5.80 ± 0.11 cm on Linux over 5 runs); the conclusions are the same on both. Full comparison: [failure analysis, section 11](docs/failure-analysis.md#11-linux-and-macos-give-different-single-runs).
+The Docker image runs the tracking table's configurations on Linux with one command ([Quick start](#quick-start)), for arm64 and x86-64. Linux and macOS are each deterministic, but they don't give identical single runs: compiler rounding differences most likely flip a few RANSAC inlier decisions, and the trajectories drift apart. With loop closure, the difference is up to 0.7 cm (fr2/desk: 6.13 ± 0.03 cm on macOS, 5.80 ± 0.11 cm on Linux over 5 runs); odometry alone, which only accumulates error, differs more (fr1/room: 30.3 vs. 23.0 cm). The conclusions are the same on both. Full comparison: [failure analysis, section 11](docs/failure-analysis.md#11-linux-and-macos-give-different-single-runs).
 
 ## Limitations
 
 - **Recorded data only:** evaluated on TUM RGB-D sequences, with the camera simulated at its recorded timestamps; no live camera.
 - **Masking isn't real-time on a CPU:** segmentation (~43 ms) can't keep up with 30 FPS, so 20% of frames are dropped.
 - **Masking doesn't reliably improve ATE,** though it doubles the correct loops; most failures on walking_xyz happen while the camera faces the ceiling.
-- **BA + loop closure** is worse than loop closure alone on fr2/desk: pose-graph edges are weighted equally, not by their uncertainty.
-- **Single runs differ between Linux and macOS** by up to 0.7 cm with loop closure.
+- **BA + loop closure** is worse than loop closure alone on fr2/desk, most likely because pose-graph edges are weighted equally, not by their uncertainty.
+- **Single runs differ between Linux and macOS:** by up to 0.7 cm with loop closure, more for odometry alone.
 - **The map is compared with a reference map, not ground truth:** the reference uses the motion-capture poses and the same mapping code.
 - **No desk class:** the segmentation model (Pascal VOC classes) has none, so desks are unlabeled obstacles.
 - **Unknown floor counts as blocked:** the robot's limit can come from what was filmed rather than from the room.
