@@ -38,6 +38,8 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 
 ## What works today
 
+How it's built and why this way (threads, ownership, design decisions with their measurements): [docs/design.md](docs/design.md).
+
 - **Pinhole camera model:** project 3D points to pixels and back-project pixels with depth to 3D, with input validation.
 - **Pose utilities:** TUM-format poses (translation + quaternion) to 4×4 rigid transforms, and relative motion between poses.
 - **Camera config:** intrinsics loaded from YAML files in `configs/`.
@@ -327,7 +329,7 @@ realtime-visual-slam/
 ├── tests/          # Unit tests and small test fixtures
 ├── configs/        # Camera parameters (YAML)
 ├── scripts/        # Evaluation (reproduce.sh, benchmarks), model export, plotting
-├── docs/           # Failure analysis, tour of the recordings, images
+├── docs/           # Design, failure analysis, tour of the recordings, images
 ├── CMakeLists.txt
 ├── CMakePresets.json
 ├── Dockerfile      # Build + evaluation image (scripts/reproduce.sh)

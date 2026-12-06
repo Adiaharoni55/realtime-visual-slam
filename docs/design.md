@@ -1,0 +1,83 @@
+# Design
+
+How the system is built and why this way. The [README](../README.md) says what it does and how well; numbers here link to it.
+
+## Overview
+
+```mermaid
+flowchart LR
+    subgraph online["Online: rtvm_run_vo"]
+        L["loader<br/>(thread)"] -->|q1| S["segmenter<br/>(thread, ONNX)"]
+        S -->|q2| T["tracker<br/>(main thread)"]
+        T -->|"BA job (copy)"| B["back end<br/>(thread, Ceres)"]
+        B -->|"BA result"| T
+        T --> LD["loop detection<br/>+ verification"]
+        LD --> PG["pose graph<br/>(at the end)"]
+        T --> R["Rerun logging"]
+    end
+    subgraph offline["Offline: rtvm_export_cloud"]
+        P["poses + depth"] --> F["floor plane"] --> G["occupancy grid"]
+        G --> W["labels, walls"] --> A["A* path"]
+    end
+    PG -->|trajectory| P
+```
+
+Without `--pipeline` and `--backend async`, the same stages run one after another on the main thread. The pipeline gives byte-identical results; async BA stays within 0.1 mm ATE.
+
+## Modules
+
+| Module | What it does | Main types |
+| --- | --- | --- |
+| camera / pose | Pinhole projection and back-projection, distortion; TUM poses ↔ 4×4 rigid transforms | `PinholeCamera`, `Pose` |
+| dataset | TUM image lists, RGB-depth association by timestamp, optional ground truth | `Frame`, `TimedPose` |
+| features / motion | ORB detection and ratio-test matching; PnP + RANSAC on depth-backprojected points | `FrameFeatures`, `MotionEstimate` |
+| VO | Frame-to-keyframe tracking, keyframe decisions, local map, sanity checks; owns everything below it | `VisualOdometry`, `VoParams` |
+| BA | Local bundle adjustment over the newest 10 keyframes (reprojection + depth residuals, Huber) | `BundleAdjuster`, `LocalBaJob` |
+| pose graph | SE(3) pose graph over keyframes: odometry and loop edges | `PoseGraph` |
+| loop detector + vocabulary | DBoW2 bag-of-words place recognition, PnP verification, consistency check against odometry; own vocabulary trainer and binary format | `LoopDetector`, `OrbVocabulary` |
+| segmentation | DeepLabV3-MobileNetV3 in ONNX Runtime: a person mask for tracking, a class map for the map | `PersonSegmenter` |
+| mapping | Floor plane (sequential RANSAC), log-odds occupancy grid with ray casting, labels, heights, Manhattan walls | `Plane`, `OccupancyGrid`, `WallSegment` |
+| planning | A\* on the grid with the robot's radius inflated; clearance, widest path, narrowest point | `planPath`, `inflate`, `Bottleneck` |
+| pipeline / queue | Bounded blocking queue (`pop`, `tryPop`, `pushDropOldest`); a 3-stage pipeline that stops cleanly on errors | `BoundedQueue<T>`, `runPipeline` |
+| visualizer | Rerun logging: images, keypoints, trajectory, map points, loop edges, the loop-closure snap | `Visualizer`, `LiveView`, `MapRecorder` |
+
+## Key design decisions
+
+| Decision | Why | Evidence |
+| --- | --- | --- |
+| **Frame-to-keyframe tracking, PnP on RGB-D depth** (not monocular) | Depth gives each match a metric 3D point, so there's no scale to estimate or drift; tracking against a keyframe instead of the previous frame stops small errors adding up every frame | ~15 ms/frame; fr2/desk odometry 13.3 cm ATE ([Results](../README.md#results)) |
+| **Local BA + pose graph** (not full BA) | Local BA cost stays fixed (10 keyframes); full BA would grow with a map of 200,000+ points. The pose graph corrects the whole trajectory after a loop, cheaply | BA 44–79 ms per keyframe; loop closure 2.9× (fr2) and 3.1× (fr1/room) lower ATE |
+| **Loop consistency check** against odometry | PnP verification checks that matches agree with each other, not that they're right: repeating texture gives consistently wrong matches with many inliers | Caught a false loop (51 inliers, 2.34 m wrong): structure_far 41.7 → 5.8 cm, no correct loop rejected on 4 sequences ([failure analysis §7](failure-analysis.md#7-false-loops-from-repeating-texture-fixed)) |
+| **One grid update per cell per frame, occupied wins** | In a 2D grid, rays from a camera 1.5 m up pass "through" desks to the wall behind; ~100 free updates beat ~6 hits per frame | Desks reappeared: occupied cells 1,721 → 5,295 ([§10](failure-analysis.md#10-three-things-that-broke-in-the-occupancy-map-fixed)) |
+| **Fit band vs. claim band** (floor, walls) | A thin band (2 cm) fits the plane or line precisely; a wider slab (±5 cm) claims the whole noisy surface, so a cluttered desk is used up in one round and a thick wall isn't found twice | Floor support 4.7% → 10.2% (over the 5% minimum); synthetic floor test 199 of 200 |
+| **Snapshot / solve / apply for async BA** | The back end gets a copy of the window and never sees the map, so the map needs no lock: the only locks are inside the two queues | Worst pose gap 128 → 21 ms; ATE unchanged (6.11 cm) ([Real-time](../README.md#real-time-performance-step-8)) |
+| **Queues of 1; drop-oldest for live input** | Little's law: latency = frames in flight ÷ throughput, so bigger queues only add latency. For a live camera, waiting is worse than losing an old frame | Queue 1 = same throughput as 4 at half the latency; fr3 realtime drops 20% at no observed accuracy loss |
+
+## Threading and ownership
+
+Each object belongs to one thread; data moves between threads only through queues (moved, never shared).
+
+| Thread | Owns | Talks through |
+| --- | --- | --- |
+| loader | image files; each `FramePacket` until it's pushed | `q1` (push) |
+| segmenter | the ONNX Runtime session, the mask dilation kernel | `q1` (pop), `q2` (push) |
+| main (tracker) | `VisualOdometry` (map, keyframes, pose graph, loop detector), CSV, trajectory, Rerun logging | `q2` (pop); BA jobs (push, drop-oldest), BA results (`tryPop` each frame) |
+| back end | one `LocalBaJob` copy at a time, its own Ceres problem | BA jobs (pop), BA results (push) |
+
+Shared read-only: the frame list, the dataset folder, the camera. Errors in any thread travel to the main thread as `std::exception_ptr` and are rethrown there; every thread is joined, also on errors.
+
+## Testing strategy
+
+- **Synthetic scenes with known answers:** projected point grids with known motion (PnP, BA, pose graph), a sliding textured wall (async BA), noisy floors under denser desks (floor RANSAC), point sets along known walls, hand-built grids (A\*, inflation, unknown = blocked).
+- **Byte-identical checks when restructuring:** splitting BA into snapshot/solve/apply, adding the viewer and the pipeline each kept trajectories identical to the code before.
+- **Sanitizers:** Debug builds run every test under ASan + UBSan; a CI job runs the concurrency tests under ThreadSanitizer. CI builds and tests on Linux, macOS and Windows; a separate workflow builds the Docker image on x86.
+- **Several runs for anything start- or timing-dependent:** ATE as mean ± std over 5 start frames; timings as the median of 5 runs on AC power.
+
+## Known limitations
+
+- **No desk class:** Pascal VOC has none, so desks stay unlabeled obstacles.
+- **Unknown = blocked:** the planner treats unseen floor as an obstacle, so the robot's limit can come from what was filmed rather than from the room.
+- **Manhattan walls:** walls that aren't at right angles to the room are treated as furniture.
+- **Async BA:** keyframes created after a BA snapshot aren't moved along with its result (no measurable ATE effect).
+- **Platform differences:** GCC (Linux) and Clang (macOS) round differently, RANSAC amplifies it, and single runs differ by up to 0.7 cm with loop closure, more without ([Docker](../README.md#docker-step-9)).
+- **Masking:** removing people doubles the correct loops but doesn't reliably improve ATE ([Dynamic scenes](../README.md#dynamic-scenes-step-5)).
