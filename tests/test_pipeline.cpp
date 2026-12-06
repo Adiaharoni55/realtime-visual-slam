@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "rtvm/pipeline.hpp"
@@ -122,4 +124,48 @@ TEST(Pipeline, RepeatedRunsDontHang) {
             [&](int&&, rtvm::PipelineFill) { return ++consumed < run % 7 + 1; });
         ASSERT_EQ(consumed, run % 7 + 1);
     }
+}
+
+TEST(Pipeline, DropOldestKeepsOrderAndCountsDrops) {
+    // A slow consumer behind a fast producer: with drop_oldest, the producer never waits, and
+    // the consumer sees fewer items, still in increasing order. Every item is either consumed
+    // or counted as dropped, and the newest one is never lost.
+    std::vector<int> received;
+    std::size_t dropped = 0;
+    rtvm::runPipeline<int>(
+        1, counter(200), [](int&) {},
+        [&](int&& x, rtvm::PipelineFill fill) {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            received.push_back(x);
+            dropped = fill.dropped;
+            return true;
+        },
+        /*drop_oldest=*/true);
+
+    ASSERT_FALSE(received.empty());
+    EXPECT_LT(received.size(), 200u);   // the producer is far faster: some must be dropped
+    for (std::size_t i = 1; i < received.size(); ++i) EXPECT_GT(received[i], received[i - 1]);
+    EXPECT_EQ(received.back(), 199);    // the last item is never dropped (nothing comes after it)
+    // fill.dropped is read when an item is taken; the last item's count is final.
+    EXPECT_EQ(received.size() + dropped, 200u);
+}
+
+TEST(Pipeline, DropOldestWithAFastConsumerDropsNothingInTheEnd) {
+    // Same items as KeepsEveryItemInOrder, but the producer is slow: no queue is ever full.
+    std::vector<int> received;
+    rtvm::runPipeline<int>(
+        2,
+        [i = 0]() mutable -> std::optional<int> {
+            if (i == 20) return std::nullopt;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return i++;
+        },
+        [](int&) {},
+        [&](int&& x, rtvm::PipelineFill fill) {
+            EXPECT_EQ(fill.dropped, 0u);
+            received.push_back(x);
+            return true;
+        },
+        /*drop_oldest=*/true);
+    EXPECT_EQ(received.size(), 20u);
 }

@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <opencv2/core.hpp>
@@ -33,7 +34,7 @@ void printUsage(const char* program) {
               << " [--vocab <file>] [--ba] [--backend sync|async]"
               << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>] [--viz-light]"
               << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]"
-              << " [--pipeline] [--queue-size <n>] [--max-frames <n>]\n";
+              << " [--pipeline] [--queue-size <n>] [--max-frames <n>] [--realtime]\n";
 }
 
 // One frame on its way through the stages: load -> segment -> track. In --pipeline mode the
@@ -76,6 +77,9 @@ int main(int argc, char** argv) {
     int queue_size = 1;       // --queue-size: capacity of each pipeline queue. 1: same
                               // throughput as 4 on fr2 and fr3, half the latency.
     int max_frames = 0;       // --max-frames: only the first n frames (after --start), 0 = all
+    bool realtime = false;    // --realtime: a simulated camera. Frames arrive at their dataset
+                              // timestamps (30 FPS), and a frame that finds the next queue full
+                              // replaces the one waiting there (drop oldest). Implies --pipeline.
     bool async_ba = false;    // --backend async: local BA on a back-end thread (with --ba);
                               // sync (default): inside track(), which waits for it
     for (int i = 1; i < argc; ++i) {
@@ -138,6 +142,9 @@ int main(int argc, char** argv) {
             async_ba = mode == "async";
         } else if (arg == "--pipeline") {
             pipeline = true;
+        } else if (arg == "--realtime") {
+            realtime = true;
+            pipeline = true;
         } else if (arg == "--ba") {
             local_ba = true;          // a flag: no value follows
         } else if (arg == "--viz") {
@@ -196,7 +203,9 @@ int main(int argc, char** argv) {
               << cv::getNumThreads() << '\n';
     std::cout << "Mode: "
               << (pipeline ? "pipeline (load | segment | track), queues of " +
-                                 std::to_string(queue_size)
+                                 std::to_string(queue_size) +
+                                 (realtime ? ", realtime: frames at their timestamps, drop oldest"
+                                           : "")
                            : std::string("sequential"))
               << '\n';
 
@@ -282,7 +291,8 @@ int main(int argc, char** argv) {
            ",ms_loop_verify,ms_ba,ms_viz,ms_total,ms_done,q1,q2"
         // Async BA: ba_delay = a result was applied this frame, made this many frames ago
         // (-1 = none); ba_dropped = this frame's BA job replaced one that was still waiting.
-           ",ba_delay,ba_dropped\n";
+        // frames_dropped (--realtime): camera frames dropped so far, before tracking saw them.
+           ",ba_delay,ba_dropped,frames_dropped\n";
 
     // The color image is needed only for masking or the viewer.
     bool need_color = static_cast<bool>(segmenter);
@@ -373,7 +383,8 @@ int main(int argc, char** argv) {
             << fill.q1          << ','
             << fill.q2          << ','
             << s.ba_applied_delay << ','
-            << s.ba_job_dropped << '\n';
+            << s.ba_job_dropped << ','
+            << fill.dropped     << '\n';
 
         if (i % 100 == 0) {
             std::cout << "Frame " << i << " / " << frames.size() << '\n';
@@ -392,10 +403,18 @@ int main(int argc, char** argv) {
             static_cast<std::size_t>(queue_size),
             [&]() -> std::optional<FramePacket> {   // loader thread
                 if (next == frames.size()) return std::nullopt;
-                return load(next++);
+                if (realtime) {
+                    // The simulated camera: frame i is ready at run_start + (its timestamp - the
+                    // first one's), not as soon as the previous one is pushed.
+                    const auto due = run_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(frames[next].timestamp - frames[0].timestamp));
+                    std::this_thread::sleep_until(due);
+                }
+                return load(next++);   // load() starts the frame's latency clock: from capture
             },
             segment,                                 // segmenter thread
-            track);                                  // this thread
+            track,                                   // this thread
+            /*drop_oldest=*/realtime);
     } else {
         for (std::size_t i = 0; i < frames.size(); ++i) {
             FramePacket p = load(i);
@@ -407,6 +426,7 @@ int main(int argc, char** argv) {
     vo.finish();
     auto end = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(end - start).count();
+    const std::size_t processed = trajectory.size();   // < frames.size() if --realtime dropped some
 
     rtvm::writeTumTrajectory((output_dir / "trajectory_vo.txt").string(), trajectory);
 
@@ -471,11 +491,17 @@ int main(int argc, char** argv) {
                                   : "Max difference graph vs. tracked: ")
               << max_diff << " m\n"
               << "Failed frames: " << vo.failures() << '\n'
-              << "Average time per frame: " << ms / frames.size() << " ms ("
-              << 1000.0 * frames.size() / ms << " FPS)\n";
+              // Per tracked frame: with --realtime, dropped frames were never tracked.
+              << "Average time per frame: " << ms / processed << " ms ("
+              << 1000.0 * processed / ms << " FPS)\n";
+    if (realtime) {
+        const std::size_t dropped = frames.size() - processed;
+        std::cout << "Realtime: " << processed << " of " << frames.size() << " frames tracked, "
+                  << dropped << " dropped (" << 100.0 * dropped / frames.size() << "%)\n";
+    }
 #ifdef RTVM_WITH_RERUN
     if (live_view) {
-        std::cout << "  of which visualization: " << 1000.0 * live_view->seconds() / frames.size()
+        std::cout << "  of which visualization: " << 1000.0 * live_view->seconds() / processed
                   << " ms\n";
     }
 #endif
@@ -484,7 +510,7 @@ int main(int argc, char** argv) {
         // Async: it runs on the back end, next to tracking.
         std::cout << "Local BA: " << vo.baRuns() << " runs, " << vo.baSeconds() << " s total ("
                   << (vo.baRuns() > 0 ? 1000.0 * vo.baSeconds() / vo.baRuns() : 0.0)
-                  << " ms per run, " << 1000.0 * vo.baSeconds() / frames.size()
+                  << " ms per run, " << 1000.0 * vo.baSeconds() / processed
                   << " ms per frame on average)\n";
         if (async_ba) {
             std::cout << "  async: " << vo.baJobsDropped() << " jobs dropped (replaced by a newer one), "

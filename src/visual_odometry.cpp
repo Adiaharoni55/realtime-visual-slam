@@ -478,8 +478,10 @@ void VisualOdometry::applyBaResult(const LocalBaResult& result) {
 
     // Free poses to the graph, points to the map. Keyframes and map points are never removed,
     // so every id still exists, even if tracking went on since the snapshot; checked anyway.
-    // (Async: the newer keyframes and points made since then stay as they are; the next job
-    // includes them.)
+    // Known limitation (async): keyframes and points made after the snapshot stay where they
+    // are, even if the keyframe they were tracked from moves; the next job includes them.
+    // followKeyframe could move them along, as it does for the current pose below, but on fr2
+    // ATE is unchanged without it (0.06113 m vs. 0.06112 sync), so it's left out.
     const int num_keyframes = graph_.numNodes();
     const int num_points = static_cast<int>(map_points_.size());
     for (std::size_t i = 0; i < result.keyframe_ids.size(); ++i) {

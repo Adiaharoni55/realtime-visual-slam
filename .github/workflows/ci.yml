@@ -51,3 +51,46 @@ jobs:
         run: cmake --build --preset debug
       - name: Test
         run: ctest --test-dir build/debug --output-on-failure
+  # ThreadSanitizer: builds with -fsanitize=thread and runs only the concurrency tests (queue,
+  # pipeline, async BA, timer). The libraries (Ceres, OpenCV, ...) come from vcpkg without TSan,
+  # so TSan can't see their synchronization: their own threads could give false reports.
+  tsan:
+    runs-on: ubuntu-latest
+    env:
+      VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/vcpkg-cache,readwrite"
+      # A data race makes the test fail at once (and shows both stacks).
+      TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
+      # OpenCV's own worker threads aren't instrumented: keep its loops on the calling thread.
+      OPENCV_FOR_THREADS_NUM: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: lukka/get-cmake@latest
+
+      - name: Restore vcpkg binary cache   # the same libraries as the Linux build above
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg-cache
+          key: vcpkg-tsan-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+          restore-keys: |
+            vcpkg-tsan-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}-
+            vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}-
+            vcpkg-${{ runner.os }}-
+
+      - name: Set up vcpkg
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/vcpkg-cache"
+          git clone https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+
+      # Newer Ubuntu kernels randomize memory more than TSan's fixed layout allows
+      # ("unexpected memory mapping"); 28 bits is what TSan supports.
+      - name: Allow TSan's memory layout
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Configure
+        run: cmake --preset tsan
+      - name: Build
+        run: cmake --build --preset tsan
+      - name: Test (concurrency only)
+        run: ctest --test-dir build/tsan -R "Queue|Pipeline|Async|ScopedTimer" --output-on-failure

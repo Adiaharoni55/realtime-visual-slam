@@ -17,6 +17,7 @@ namespace rtvm {
 struct PipelineFill {
     std::size_t q1 = 0;   // produced, waiting for the middle stage
     std::size_t q2 = 0;   // transformed, waiting for the consumer
+    std::size_t dropped = 0;   // drop_oldest: items dropped so far, in both queues together
 };
 
 namespace detail {
@@ -66,12 +67,18 @@ private:
 // Ownership: an item is moved from stage to stage, never shared. Whatever a stage function
 // uses besides the item must be used by that stage only (or be read-only), or it needs a lock.
 //
+// drop_oldest: a stage never waits for a full queue; the oldest waiting item is dropped
+// instead (BoundedQueue::pushDropOldest). For a live source, e.g. a camera: it can't be told to
+// wait, and a stale frame is worth less than a fresh one. Then consume sees a subsequence, in
+// order. Default: every item is kept, and a stage waits while the next queue is full.
+//
 // Errors: an exception in any stage stops the pipeline and is rethrown here, on the calling
 // thread, after every thread has been joined. If several stages throw, the earliest stage's
 // exception wins (a later stage often fails only because of it).
 // capacity: of each queue (> 0).
 template <typename T, typename Produce, typename Transform, typename Consume>
-void runPipeline(std::size_t capacity, Produce produce, Transform transform, Consume consume) {
+void runPipeline(std::size_t capacity, Produce produce, Transform transform, Consume consume,
+                 bool drop_oldest = false) {
     BoundedQueue<T> q1(capacity);
     BoundedQueue<T> q2(capacity);
 
@@ -91,7 +98,9 @@ void runPipeline(std::size_t capacity, Produce produce, Transform transform, Con
         threads.emplace_back([&] {
             try {
                 while (std::optional<T> item = produce()) {
-                    if (!q1.push(std::move(*item))) break;   // q1 closed: the consumer stopped
+                    const bool pushed = drop_oldest ? q1.pushDropOldest(std::move(*item))
+                                                    : q1.push(std::move(*item));
+                    if (!pushed) break;   // q1 closed: the consumer stopped
                 }
             } catch (...) {
                 produce_error = std::current_exception();
@@ -103,7 +112,9 @@ void runPipeline(std::size_t capacity, Produce produce, Transform transform, Con
             try {
                 while (std::optional<T> item = q1.pop()) {   // until q1 is closed and drained
                     transform(*item);
-                    if (!q2.push(std::move(*item))) break;   // q2 closed: the consumer stopped
+                    const bool pushed = drop_oldest ? q2.pushDropOldest(std::move(*item))
+                                                    : q2.push(std::move(*item));
+                    if (!pushed) break;   // q2 closed: the consumer stopped
                 }
             } catch (...) {
                 transform_error = std::current_exception();
@@ -115,7 +126,7 @@ void runPipeline(std::size_t capacity, Produce produce, Transform transform, Con
         // The consumer runs here, on the calling thread.
         try {
             while (std::optional<T> item = q2.pop()) {
-                const PipelineFill fill{q1.size(), q2.size()};
+                const PipelineFill fill{q1.size(), q2.size(), q1.dropped() + q2.dropped()};
                 if (!consume(std::move(*item), fill)) break;   // stop early
             }
         } catch (...) {

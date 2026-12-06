@@ -38,7 +38,9 @@ if "ms_total" not in d.dtype.names:
 
 total = d["ms_total"]   # per frame: start of loading -> end of tracking (the latency)
 names = d.dtype.names
-pipelined = "q1" in names and (d["q1"].sum() + d["q2"].sum()) > 0
+realtime = "frames_dropped" in names and d["frames_dropped"][-1] > 0
+# Queues of 1 can look empty at every pop, so --realtime (drops) also counts as pipelined.
+pipelined = realtime or ("q1" in names and (d["q1"].sum() + d["q2"].sum()) > 0)
 n = len(total)
 total_sum = total.sum()
 
@@ -82,7 +84,7 @@ else:
 
 print()
 print("p95/max for stages: over the frames where the stage ran (keyframes for BA and loops).")
-print(f"Mode: {'pipeline' if pipelined else 'sequential'}")
+print(f"Mode: {'realtime pipeline (frames at their timestamps, drop oldest)' if realtime else 'pipeline' if pipelined else 'sequential'}")
 print(f"Latency (load -> pose): mean {total.mean():.1f} ms, p95 {np.percentile(total, 95):.1f} ms, "
       f"max {total.max():.1f} ms")
 if "ms_done" in names:
@@ -115,3 +117,9 @@ if "ba_delay" in names and (d["ba_delay"] >= 0).any():
           f"(replaced by a newer one); delay from keyframe to applied result: mean "
           f"{delay.mean():.1f} frames, p95 {np.percentile(delay, 95):.0f}, max {delay.max():.0f}")
     print("  (the result of the last job is applied by finish(), after the last frame: not counted)")
+if realtime:
+    # --realtime: frames arrive at their timestamps; one that finds a full queue replaces the
+    # frame waiting there. Throughput above is then of the tracked frames only.
+    dropped = int(d["frames_dropped"][-1])
+    print(f"Realtime: {n} frames tracked, {dropped} dropped "
+          f"({100 * dropped / (n + dropped):.1f}% of {n + dropped})")
