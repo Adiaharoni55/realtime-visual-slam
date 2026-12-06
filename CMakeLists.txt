@@ -195,8 +195,13 @@ if(RTVM_WITH_RERUN)
 endif()
 
 # Windows finds DLLs next to the program, so copy them there after each build.
+# All apps share one folder, and the copy runs as part of each link step. Linked in
+# parallel, two apps can open the same DLL at once ("permission denied"), so a job pool
+# of size 1 links them one at a time. Compiling stays parallel.
 if(WIN32)
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS rtvm_link_dlls=1)
     foreach(app rtvm_run_vo rtvm_train_vocab rtvm_convert_vocab rtvm_segment_demo rtvm_export_cloud)
+        set_property(TARGET ${app} PROPERTY JOB_POOL_LINK rtvm_link_dlls)
         add_custom_command(TARGET ${app} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     $<TARGET_RUNTIME_DLLS:${app}> $<TARGET_FILE_DIR:${app}>

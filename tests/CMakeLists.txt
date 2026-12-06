@@ -43,7 +43,9 @@ target_compile_definitions(rtvm_tests PRIVATE
 )
 
 # Windows finds DLLs next to the program; this must run before the tests are discovered.
+# Same one-at-a-time link pool as the apps (see the top-level CMakeLists.txt).
 if(WIN32)
+    set_property(TARGET rtvm_tests PROPERTY JOB_POOL_LINK rtvm_link_dlls)
     add_custom_command(TARGET rtvm_tests POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 $<TARGET_RUNTIME_DLLS:rtvm_tests> $<TARGET_FILE_DIR:rtvm_tests>
