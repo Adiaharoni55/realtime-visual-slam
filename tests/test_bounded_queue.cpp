@@ -157,9 +157,9 @@ TEST(BoundedQueue, CloseWakesWaitingPush) {
 // ---- Many threads: nothing lost, nothing duplicated ----
 
 TEST(BoundedQueue, StressTwoProducersTwoConsumers) {
-    constexpr int kProducers = 2;
-    constexpr int kConsumers = 2;
-    constexpr int kPerProducer = 10000;
+    static constexpr int kProducers = 2;
+    static constexpr int kConsumers = 2;
+    static constexpr int kPerProducer = 10000;
     // Small capacity: producers and consumers block on each other thousands of times.
     rtvm::BoundedQueue<int> q(8);
 
