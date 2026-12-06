@@ -81,5 +81,5 @@ Shared read-only: the frame list, the dataset folder, the camera. Errors in any 
 - **Unknown = blocked:** the planner treats unseen floor as an obstacle, so the robot's limit can come from what was filmed rather than from the room.
 - **Manhattan walls:** walls that aren't at right angles to the room are treated as furniture.
 - **Async BA:** keyframes created after a BA snapshot aren't moved along with its result (no measurable ATE effect).
-- **Platform differences:** GCC (Linux) and Clang (macOS) round differently, RANSAC amplifies it, and single runs differ by up to 0.7 cm with loop closure, more without ([Docker](../README.md#reproducibility-docker)).
+- **Platform differences:** GCC (Linux) and Clang (macOS) round differently, RANSAC amplifies it, and single runs differ by up to 0.7 cm with loop closure, more without ([failure analysis, section 11](failure-analysis.md#11-linux-and-macos-give-different-single-runs)).
 - **Masking:** removing people doubles the correct loops but doesn't reliably improve ATE ([Dynamic scenes](../README.md#dynamic-scenes)).

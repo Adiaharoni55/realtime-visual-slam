@@ -27,7 +27,7 @@ lookup() {   # lookup <sequence>: sets DIR, CAM, EXPECTED; fails for an unknown 
         fr1_desk)    DIR=rgbd_dataset_freiburg1_desk; CAM=tum_fr1; EXPECTED="6.5 5.3 4.1 3.6" ;;
         fr2_desk)    DIR=rgbd_dataset_freiburg2_desk; CAM=tum_fr2; EXPECTED="13.3 9.5 4.6 6.1" ;;
         fr1_room)    DIR=rgbd_dataset_freiburg1_room; CAM=tum_fr1; EXPECTED="30.3 28.9 9.8 9.3" ;;
-        # Step 5: mean of 5 runs (starting at frames 0-4); this run starts at frame 0.
+        # The dynamic-scenes table: mean of 5 runs (starting at frames 0-4); this run starts at frame 0.
         fr3_walking) DIR=rgbd_dataset_freiburg3_walking_xyz; CAM=tum_fr3; EXPECTED="18.37 20.55 12.15 13.47" ;;
         *) return 1 ;;
     esac

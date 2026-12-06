@@ -1,13 +1,13 @@
-"""Step 8 benchmark: the real-time table, before vs. after.
+"""Real-time benchmark: the README's real-time table, before vs. after.
 
-Usage: python scripts/bench_step8.py [runs] [name filter]   (from the repo root, after a Release build)
+Usage: python scripts/bench_realtime.py [runs] [name filter]   (from the repo root, after a Release build)
 
 Runs every configuration below `runs` times (default 5) and prints a Markdown table:
   timings (throughput, latency, gaps between poses, frames over 33 ms, peak memory): the median
   over the runs; ATE: mean ± std over the runs.
 Must run on AC power (macOS): on battery the Mac slept in the middle of runs, which turns one gap
 between poses into minutes. A run with a gap over 2 s is redone anyway (up to 3 tries).
-Raw numbers go to output/bench_step8.csv.
+Raw numbers go to output/bench_realtime.csv.
 """
 import csv
 import re
@@ -102,7 +102,7 @@ def main():
                   flush=True)
 
     Path("output").mkdir(exist_ok=True)
-    with open("output/bench_step8.csv", "w", newline="") as f:
+    with open("output/bench_realtime.csv", "w", newline="") as f:
         w = csv.writer(f)
         keys = list(next(iter(results.values()))[0].keys())
         w.writerow(["config", "run"] + keys)

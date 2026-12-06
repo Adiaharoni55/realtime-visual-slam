@@ -57,7 +57,7 @@ struct GridParams {
     // all the cell's votes ("none" included), and strictly more votes than any other furniture
     // class. The share is an integer fraction so the comparison is exact.
     int min_label_votes = 3;
-    int label_share_num = 1;      // 1/3, measured on fr1/room (notes/experiments.md): a strict
+    int label_share_num = 1;      // 1/3, measured on fr1/room (failure analysis, section 10): a strict
     int label_share_den = 3;      // majority drops real monitors whose cells hold desk points
 };
 

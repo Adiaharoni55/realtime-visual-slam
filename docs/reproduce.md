@@ -1,6 +1,6 @@
 # Reproducing every result
 
-The commands behind each table and image in the [README](../README.md), from the repo root after a Release build (`cmake --preset release && cmake --build --preset release`) and with the TUM sequences in `data/` (see [Data](../README.md#data)). For the ATE tables alone, Docker is simpler: see [Quick start](../README.md#quick-start).
+The commands behind each table and image in the [README](../README.md), from the repo root after a Release build (`cmake --preset release && cmake --build --preset release`) and with the TUM sequences in `data/` (see [Quick start](../README.md#quick-start)). For the ATE tables alone, Docker is simpler: see [Quick start](../README.md#quick-start).
 
 `--start <frame>` skips the first frames (used for the repeated runs).
 
@@ -85,7 +85,7 @@ On AC power (the benchmark script refuses to run on battery):
 python scripts/profile_table.py            # per-stage times, latency, gaps, queue fill, async BA delay
 ./build/release/rtvm_run_vo data/rgbd_dataset_freiburg3_walking_xyz configs/tum_fr3.yaml --vocab models/orb_vocab.bin \
     --mask models/deeplabv3_mobilenet.onnx --realtime
-python scripts/bench_step8.py 5            # the README's table, ~25 min; writes output/bench_step8.csv
+python scripts/bench_realtime.py 5         # the README's table, ~25 min; writes output/bench_realtime.csv
 cmake --preset tsan && cmake --build --preset tsan
 ctest --test-dir build/tsan -R "Queue|Pipeline|Async|ScopedTimer"   # the concurrency tests under ThreadSanitizer
 ```

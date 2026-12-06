@@ -1,6 +1,6 @@
-# Failure analysis (v0.1–v0.4)
+# Failure analysis
 
-Sections 1–5 cover the visual odometry of v0.1, section 6 the backend of v0.2, sections 7–9 loop closure and dynamic scenes (v0.3), and section 10 the occupancy map (v0.4).
+Sections 1–5 cover the visual odometry, section 6 the backend, sections 7–9 loop closure and dynamic scenes, section 10 the occupancy map, and section 11 the difference between Linux and macOS.
 
 Frame-to-keyframe RGB-D visual odometry: ORB features, PnP + RANSAC on depth-backprojected points, and a new keyframe after 0.05 m, 5° or fewer than 100 inliers. No backend optimization yet. Evaluated with [evo](https://github.com/MichaelGrupp/evo) (`--align`; RPE over 1-second windows, all pairs).
 
@@ -156,13 +156,30 @@ The two runs are identical until the mask switches on, and the difference lies w
 
 ## 10. Three things that broke in the occupancy map (fixed)
 
-All on fr1/room, ground-truth poses unless noted. Measurements in notes/experiments.md (Step 6).
+All on fr1/room, ground-truth poses unless noted.
 
 **The desk was chosen as the floor.** The first fit took the plane with the most points: the desk tops (20.8% of the points), 0.75 m above the real floor, with 13% of all points "under the floor". Taking the lowest plane wasn't enough at first: removing a ±2 cm band per round spent 3 of the 4 rounds on desk layers (keyboards and books lie at slightly different heights), and the floor's noisy far points (Kinect at 3–4 m) left it with 4.7% of the points, under the 5% minimum. Fix: each plane claims a ±5 cm slab, so a cluttered desk is used up in one round and the whole noisy floor counts (10.2%). A later synthetic test with ±4 cm noise also showed that 500 RANSAC tries rarely draw three floor points once the floor is ~11% of what's left (50 of 200 seed pairs passed); 4000 tries scored on 5000 random points and 5 refits on the slab pass 199 of 200.
 
 **Rays erased the desks.** In a 2D grid, a ray from the camera (~1.5 m high) to the wall behind a desk crosses the desk's cells, far above them. Per frame a desk cell got ~6 hits (+0.85) and ~100 such rays (−0.4), so desks came out as free floor. Fix: within one frame each cell is updated once, and a cell an obstacle point hit stays occupied (OctoMap's per-scan rule). Occupied cells went from 1,721 to 5,295, and the desks appeared as black blocks.
 
 **One blurry frame made a sofa.** Votes were counted per point, so 42 sampled pixels of a misread desk patch in one frame were 42 votes, and a "sofa" appeared on the map. Fix: one vote per cell per frame, for the cell's most common class that frame, so "3 votes" means "3 frames agree". The label also needs ⅓ of all the cell's votes, background included: a strict majority dropped real monitors, whose 5 cm columns also hold desk and keyboard points (measured: monitors 73 → 17 cells with a majority, 42 with ⅓; the extra cells checked by eye were real).
+
+## 11. Linux and macOS give different single runs
+
+The Docker image (Linux, GCC) and the native macOS build (Clang) run the same code on the same data, and each is deterministic (repeated runs are byte-identical), but they don't give the same trajectories. Single runs, ATE in cm, macOS / Linux:
+
+| Sequence | Odometry | + local BA | + loop closure | + BA + loop closure |
+| --- | --- | --- | --- | --- |
+| fr1/xyz | 5.00 / 5.12 | 3.88 / 3.51 | 1.33 / 1.38 | 1.37 / 1.40 |
+| fr1/desk | 6.49 / 7.41 | 5.31 / 7.15 | 4.13 / 3.42 | 3.62 / 2.94 |
+| fr2/desk | 13.28 / 12.83 | 9.47 / 9.13 | 4.56 / 3.86 | 6.11 / 5.74 |
+| fr1/room | 30.34 / 23.01 | 28.90 / 22.39 | 9.83 / 10.13 | 9.27 / 9.26 |
+
+**Is it noise?** No: fr2/desk with BA + loop closure, started at frames 0–4, gives 6.13 ± 0.03 cm on macOS and 5.80 ± 0.11 cm on Linux, with no overlap.
+
+**Where it starts:** on the first frames, the ORB matches are identical on both platforms (679, 668, 692, …), but `solvePnPRansac` finds different inlier counts from frame 1 on (485 vs. 533). The tracking runs on one thread, so thread timing isn't the cause. The most likely cause is that GCC and Clang round some floating-point operations differently (fused multiply-adds, different math libraries): a point at 1.999 px on one is at 2.001 px on the other, RANSAC's 2 px threshold flips, a different model wins, and the trajectories drift apart. (Not proven: that would take building OpenCV without FMA on both.)
+
+**What it means:** odometry, which only accumulates, differs most (fr1/room: 30.3 vs. 23.0 cm); loop closure pulls the platforms back together (9.27 vs. 9.26 cm). Neither platform is better: Linux is lower on fr2/desk and fr1/room, higher on fr1/desk. The conclusions hold on both: loop closure is the largest gain everywhere, and BA + loop closure is worse than loop closure alone on fr2/desk. A difference under ~0.7 cm between two single runs isn't a result.
 
 ## Next steps
 
@@ -171,8 +188,8 @@ All on fr1/room, ground-truth poses unless noted. Measurements in notes/experime
 | A wrong estimate could be accepted | reject estimates with too few inliers or an impossible motion between frames | Done (v0.2) |
 | Accumulated drift; the loop doesn't close | local bundle adjustment, pose graph and loop closure | Done (v0.2) |
 | False loops from repeating texture pass PnP verification (section 7) | consistency check against odometry | Done (v0.3) |
-| Moving objects (section 9) | segmentation masks for people (Step 5) | Done (v0.3): more correct loops, lower RPE on walking; ATE not reliably better |
-| Single runs can mislead (section 9) | report mean ± std over 5 runs | Done (v0.3) |
+| Moving objects (section 9) | segmentation masks for people | Done (v0.3): more correct loops, lower RPE on walking; ATE not reliably better |
+| Single runs can mislead (sections 9 and 11) | report mean ± std over 5 runs | Done (v0.3) |
 | BA and loop closure interact; imprecise loops hurt (sections 6 and 8) | weight edges by their uncertainty; global BA after loop closure with merged map points | Planned |
 | Failures while facing the ceiling: too little valid depth (section 9) | keep the motion through failed frames instead of losing it | Planned |
 | Bad regions at depth edges (section 9) | test the hypothesis: mask the patch by hand vs. random patches | Planned |

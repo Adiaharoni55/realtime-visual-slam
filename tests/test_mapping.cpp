@@ -97,7 +97,7 @@ TEST(FitFloorPlane, FloorBeatsDenserDeskAbove) {
 // whole floor slab (slab_half_thickness) counts as support, so it still qualifies.
 // A hard scene: once the desk is gone the floor is ~11% of the points, and the wall's bottom
 // tempts tilted planes. It runs over 5 cloud / RANSAC seed pairs so it checks a margin, not one
-// lucky draw. (Measured over 200 pairs, notes/experiments.md: 200 pass; 110 fail with a 2 cm
+// lucky draw. (Measured over 200 pairs: 200 pass; 110 fail with a 2 cm
 // slab, 81 with no slab refits, 52 with 500 iterations.)
 TEST(FitFloorPlane, NoisyFloorCountsItsWholeSlab) {
     for (std::uint32_t s = 0; s < 5; ++s) {
