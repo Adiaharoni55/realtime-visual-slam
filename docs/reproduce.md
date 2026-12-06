@@ -1,0 +1,98 @@
+# Reproducing every result
+
+The commands behind each table and image in the [README](../README.md), from the repo root after a Release build (`cmake --preset release && cmake --build --preset release`) and with the TUM sequences in `data/` (see [Data](../README.md#data)). For the ATE tables alone, Docker is simpler: see [Quick start](../README.md#quick-start).
+
+`--start <frame>` skips the first frames (used for the repeated runs).
+
+## Tracking and loop closure
+
+```bash
+./build/release/rtvm_train_vocab models/orb_vocab.bin data/rgbd_dataset_freiburg1_xyz data/rgbd_dataset_freiburg1_desk data/rgbd_dataset_freiburg1_room
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml --ba --vocab models/orb_vocab.bin
+evo_ape tum data/rgbd_dataset_freiburg2_desk/groundtruth.txt output/trajectory.txt --align
+scripts/reproduce.sh all      # the whole ATE table, next to the README's numbers
+```
+
+## Dynamic scenes
+
+```bash
+# Export the segmentation model, run with masking, and the 5-run table
+pip install torch torchvision onnx onnxruntime pillow
+python scripts/export_segmentation.py      # writes models/deeplabv3_mobilenet.onnx
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg3_walking_xyz configs/tum_fr3.yaml --vocab models/orb_vocab.bin --mask models/deeplabv3_mobilenet.onnx
+python scripts/noise_runs.py               # all configurations, ~30 min; writes output/noise_runs.csv
+python scripts/check_loops.py data/rgbd_dataset_freiburg3_walking_xyz   # last run's loops vs. ground truth
+```
+
+## Occupancy map
+
+```bash
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml --ba --vocab models/orb_vocab.bin
+evo_traj tum output/trajectory.txt --ref data/rgbd_dataset_freiburg1_room/groundtruth.txt --align --save_as_tum
+mv trajectory.tum output/trajectory_aligned.tum   # SLAM poses in the ground-truth frame
+# Map from motion-capture poses vs. SLAM poses: IoU, walls, labels, heights (output/map_*.png)
+./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
+    --segment models/deeplabv3_mobilenet.onnx --compare-poses output/trajectory_aligned.tum \
+    --grid output/map.png --out output/room_cloud.ply
+# The README's map image: labels, walls and an A* path for a 0.14 m robot
+./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
+    --segment models/deeplabv3_mobilenet.onnx --grid output/map_gt.png \
+    --robot-radius 0.14 --path -1.05 0.63 1.4 -0.7 --grid-scale 5 --out output/room_cloud.ply
+```
+
+## Rerun recordings
+
+Configure with `-DRTVM_WITH_RERUN=ON`; viewer: `pip install rerun-sdk==0.44.0` (the same version as the C++ SDK).
+
+```bash
+cmake --preset release -DRTVM_WITH_RERUN=ON && cmake --build --preset release
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg1_xyz configs/tum_fr1.yaml --vocab models/orb_vocab.bin --viz   # live
+
+# The dense desk behind the SLAM view, from the motion-capture poses
+./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml \
+    --every 30 --out output/cloud_fr2_desk.ply
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml --ba \
+    --vocab models/orb_vocab.bin --viz-light --cloud output/cloud_fr2_desk.ply --rrd output/fr2_desk.rrd
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg3_walking_xyz configs/tum_fr3.yaml \
+    --vocab models/orb_vocab.bin --mask models/deeplabv3_mobilenet.onnx --viz-light --rrd output/fr3_walking.rrd
+# The room map (same command as the map image, plus --rrd)
+./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
+    --segment models/deeplabv3_mobilenet.onnx --grid output/map_gt.png \
+    --robot-radius 0.14 --path -1.05 0.63 1.4 -0.7 --grid-scale 5 --out output/room_cloud.ply \
+    --rrd output/fr1_room_map.rrd
+
+# Layouts merged into the files, then compacted
+python scripts/make_blueprint.py           # writes output/blueprints/{slam,map}.rbl
+mkdir -p output/publish
+for pair in fr2_desk:slam fr3_walking:slam fr1_room_map:map; do
+    rec=${pair%%:*}; bp=${pair##*:}
+    rerun rrd merge output/$rec.rrd output/blueprints/$bp.rbl > output/publish/$rec.merged.rrd
+    rerun rrd optimize output/publish/$rec.merged.rrd > output/publish/$rec.rrd
+    rm output/publish/$rec.merged.rrd
+done
+rerun output/publish/fr2_desk.rrd
+```
+
+The browser links point to copies on GitHub Pages ([realtime-visual-slam-demo](https://github.com/Adiaharoni55/realtime-visual-slam-demo)): the web viewer can't load files from GitHub release downloads, which don't allow cross-site requests.
+
+## Real-time performance
+
+On AC power (the benchmark script refuses to run on battery):
+
+```bash
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml --ba --vocab models/orb_vocab.bin \
+    --pipeline --backend async
+python scripts/profile_table.py            # per-stage times, latency, gaps, queue fill, async BA delay
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg3_walking_xyz configs/tum_fr3.yaml --vocab models/orb_vocab.bin \
+    --mask models/deeplabv3_mobilenet.onnx --realtime
+python scripts/bench_step8.py 5            # the README's table, ~25 min; writes output/bench_step8.csv
+cmake --preset tsan && cmake --build --preset tsan
+ctest --test-dir build/tsan -R "Queue|Pipeline|Async|ScopedTimer"   # the concurrency tests under ThreadSanitizer
+```
+
+## Linux vs. macOS
+
+```bash
+docker run --rm -v "$PWD/data:/data" -v "$PWD/models:/models" -v "$PWD/output:/output" rtvm all   # Linux column
+scripts/reproduce.sh all                                                                          # macOS column
+```

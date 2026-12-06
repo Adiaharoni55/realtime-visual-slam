@@ -22,6 +22,8 @@ flowchart LR
     PG -->|trajectory| P
 ```
 
+With the viewer on, a copy of the pose graph is also optimized at each loop, for display only; tracking doesn't use it.
+
 Without `--pipeline` and `--backend async`, the same stages run one after another on the main thread. The pipeline gives byte-identical results; async BA stays within 0.1 mm ATE.
 
 ## Modules
@@ -45,12 +47,12 @@ Without `--pipeline` and `--backend async`, the same stages run one after anothe
 
 | Decision | Why | Evidence |
 | --- | --- | --- |
-| **Frame-to-keyframe tracking, PnP on RGB-D depth** (not monocular) | Depth gives each match a metric 3D point, so there's no scale to estimate or drift; tracking against a keyframe instead of the previous frame stops small errors adding up every frame | ~15 ms/frame; fr2/desk odometry 13.3 cm ATE ([Results](../README.md#results)) |
+| **Frame-to-keyframe tracking, PnP on RGB-D depth** (not monocular) | Depth gives each match a metric 3D point, so there's no scale to estimate or drift; tracking against a keyframe adds one link to the chain per keyframe instead of per frame, so errors accumulate more slowly (drift remains: that's what loop closure is for) | ~15 ms/frame for odometry ([Tracking](../README.md#tracking-and-loop-closure)) |
 | **Local BA + pose graph** (not full BA) | Local BA cost stays fixed (10 keyframes); full BA would grow with a map of 200,000+ points. The pose graph corrects the whole trajectory after a loop, cheaply | BA 44–79 ms per keyframe; loop closure 2.9× (fr2) and 3.1× (fr1/room) lower ATE |
 | **Loop consistency check** against odometry | PnP verification checks that matches agree with each other, not that they're right: repeating texture gives consistently wrong matches with many inliers | Caught a false loop (51 inliers, 2.34 m wrong): structure_far 41.7 → 5.8 cm, no correct loop rejected on 4 sequences ([failure analysis §7](failure-analysis.md#7-false-loops-from-repeating-texture-fixed)) |
 | **One grid update per cell per frame, occupied wins** | In a 2D grid, rays from a camera 1.5 m up pass "through" desks to the wall behind; ~100 free updates beat ~6 hits per frame | Desks reappeared: occupied cells 1,721 → 5,295 ([§10](failure-analysis.md#10-three-things-that-broke-in-the-occupancy-map-fixed)) |
 | **Fit band vs. claim band** (floor, walls) | A thin band (2 cm) fits the plane or line precisely; a wider slab (±5 cm) claims the whole noisy surface, so a cluttered desk is used up in one round and a thick wall isn't found twice | Floor support 4.7% → 10.2% (over the 5% minimum); synthetic floor test 199 of 200 |
-| **Snapshot / solve / apply for async BA** | The back end gets a copy of the window and never sees the map, so the map needs no lock: the only locks are inside the two queues | Worst pose gap 128 → 21 ms; ATE unchanged (6.11 cm) ([Real-time](../README.md#real-time-performance-step-8)) |
+| **Snapshot / solve / apply for async BA** | The back end gets a copy of the window and never sees the map, so the map needs no lock: the only locks are inside the two queues | Worst pose gap 128 → 21 ms; ATE unchanged (6.11 cm) ([Real-time](../README.md#real-time-performance)) |
 | **Queues of 1; drop-oldest for live input** | Little's law: latency = frames in flight ÷ throughput, so bigger queues only add latency. For a live camera, waiting is worse than losing an old frame | Queue 1 = same throughput as 4 at half the latency; fr3 realtime drops 20% at no observed accuracy loss |
 
 ## Threading and ownership
@@ -79,5 +81,5 @@ Shared read-only: the frame list, the dataset folder, the camera. Errors in any 
 - **Unknown = blocked:** the planner treats unseen floor as an obstacle, so the robot's limit can come from what was filmed rather than from the room.
 - **Manhattan walls:** walls that aren't at right angles to the room are treated as furniture.
 - **Async BA:** keyframes created after a BA snapshot aren't moved along with its result (no measurable ATE effect).
-- **Platform differences:** GCC (Linux) and Clang (macOS) round differently, RANSAC amplifies it, and single runs differ by up to 0.7 cm with loop closure, more without ([Docker](../README.md#docker-step-9)).
-- **Masking:** removing people doubles the correct loops but doesn't reliably improve ATE ([Dynamic scenes](../README.md#dynamic-scenes-step-5)).
+- **Platform differences:** GCC (Linux) and Clang (macOS) round differently, RANSAC amplifies it, and single runs differ by up to 0.7 cm with loop closure, more without ([Docker](../README.md#reproducibility-docker)).
+- **Masking:** removing people doubles the correct loops but doesn't reliably improve ATE ([Dynamic scenes](../README.md#dynamic-scenes)).
