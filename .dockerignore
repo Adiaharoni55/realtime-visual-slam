@@ -1,0 +1,14 @@
+# Keep the build context small, and private or licensed files out of the image.
+# Data and models are mounted at run time (docker run -v ...), never copied in.
+.git
+build/
+vcpkg_installed/
+data/
+output/
+models/
+notes/
+docs/
+.vscode/
+.cache/
+**/.DS_Store
+**/__pycache__

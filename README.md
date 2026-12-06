@@ -170,6 +170,28 @@ Release build, Apple M4 Pro on AC power. Timings and memory: the median of 5 run
 
 The live viewer keeps up too: fr2 with `--pipeline --backend async --viz` runs at 82 FPS with logging at 0.8 ms per frame (one frame of 2965 over 33 ms), so logging stays on the tracking thread. Not done: keyframes created after a BA snapshot aren't moved along with the result (ATE shows no effect), and loop closure stays on the tracking thread, since its detection and verification take ~2–3 ms and the pose graph runs once at the end.
 
+### Docker (Step 9)
+
+One command reproduces the ATE tables on Linux, with no vcpkg, Ceres or OpenCV to install. The data and models are mounted, not shipped in the image (TUM's license and size):
+
+```bash
+docker build -t rtvm .     # first build ~30-60 min (OpenCV and Ceres from source); unit tests run inside
+docker run --rm -v "$PWD/data:/data" -v "$PWD/models:/models" -v "$PWD/output:/output" rtvm fr2_desk
+```
+
+`fr2_desk` can be `fr1_xyz`, `fr1_desk`, `fr1_room`, `fr3_walking` or `all`. [scripts/reproduce.sh](scripts/reproduce.sh) runs the four configurations of the table above, evaluates them with evo and prints them next to the README's numbers; it also runs natively (`scripts/reproduce.sh all`). The image is multi-stage: one stage compiles and runs the unit tests, and the final image (926 MB) gets only the programs, two shared libraries (ONNX Runtime and DBoW2), the configs and Python with evo. It builds for arm64 (Apple Silicon) and x86-64.
+
+**Linux doesn't give the same numbers as macOS.** Single runs, ATE in cm, macOS / Docker:
+
+| Sequence | Odometry | + local BA | + loop closure | + BA + loop closure |
+| --- | --- | --- | --- | --- |
+| fr1/xyz | 5.00 / 5.12 | 3.88 / 3.51 | 1.33 / 1.38 | 1.37 / 1.40 |
+| fr1/desk | 6.49 / 7.41 | 5.31 / 7.15 | 4.13 / 3.42 | 3.62 / 2.94 |
+| fr2/desk | 13.28 / 12.83 | 9.47 / 9.13 | 4.56 / 3.86 | 6.11 / 5.74 |
+| fr1/room | 30.34 / 23.01 | 28.90 / 22.39 | 9.83 / 10.13 | 9.27 / 9.26 |
+
+Both platforms are deterministic (repeated runs are byte-identical), and the difference is outside the run-to-run spread: fr2/desk with BA + loop closure, started at frames 0–4, gives 6.13 ± 0.03 cm on macOS and 5.80 ± 0.11 cm on Linux, with no overlap. The cause: on the same frames, ORB matches are identical on both, but `solvePnPRansac` finds different inlier counts from the first frame on (485 vs. 533). The most likely reason is that GCC and Clang round some floating-point operations differently (fused multiply-adds, different math libraries): a point at 1.999 px on one is at 2.001 px on the other, RANSAC keeps a different model, and the trajectories drift apart. Odometry alone, which only accumulates, differs most (fr1/room: 30.3 vs. 23.0 cm); loop closure pulls the platforms back together (9.27 vs. 9.26 cm). The conclusions hold on both: loop closure is the largest gain everywhere, and BA + loop closure is worse than loop closure alone on fr2/desk. This is why the tables report several runs where it matters: a rounding difference in the last digit is enough to move a single run by 0.5 cm.
+
 ### Reproduce
 
 ```bash
@@ -261,8 +283,7 @@ ctest --test-dir build/tsan -R "Queue|Pipeline|Async|ScopedTimer"   # the concur
 
 ## Tech stack
 
-C++17 · std::thread (mutexes, condition variables) · CMake + presets · vcpkg · Eigen · OpenCV · Ceres · DBoW2 · yaml-cpp · ONNX Runtime · GoogleTest · GitHub Actions · ASan / UBSan / TSan · evo (Python) · PyTorch (model export only)
-*Planned:* Rerun, TSan, Instruments / Tracy, Docker
+C++17 · std::thread (mutexes, condition variables) · CMake + presets · vcpkg · Eigen · OpenCV · Ceres · DBoW2 · yaml-cpp · ONNX Runtime · GoogleTest · GitHub Actions · ASan / UBSan / TSan · Rerun · Docker · evo (Python) · PyTorch (model export only)
 
 ## Build
 
@@ -278,6 +299,8 @@ ctest --test-dir build/debug --output-on-failure   # run unit tests
 ```
 
 Use the `release` preset for optimized builds. Debug builds run with AddressSanitizer and UndefinedBehaviorSanitizer.
+
+Or skip all of this and use Docker: see [Docker](#docker-step-9).
 
 ## Data
 
@@ -303,10 +326,11 @@ realtime-visual-slam/
 ├── apps/           # Programs: rtvm_run_vo, rtvm_export_cloud (maps), rtvm_train_vocab, rtvm_convert_vocab, rtvm_segment_demo
 ├── tests/          # Unit tests and small test fixtures
 ├── configs/        # Camera parameters (YAML)
-├── scripts/        # Python helpers (model export, plotting, evaluation)
+├── scripts/        # Evaluation (reproduce.sh, benchmarks), model export, plotting
 ├── docs/           # Failure analysis, tour of the recordings, images
 ├── CMakeLists.txt
 ├── CMakePresets.json
+├── Dockerfile      # Build + evaluation image (scripts/reproduce.sh)
 └── vcpkg.json      # Dependencies
 ```
 

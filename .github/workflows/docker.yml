@@ -1,0 +1,31 @@
+name: Docker
+
+# Builds the image on x86 (the Mac builds arm64), without running it: catches a Dockerfile that no
+# longer builds. A full build compiles OpenCV and Ceres (30-60 min), so it runs only when the
+# Docker setup or the dependencies change, on version tags, or by hand (Actions tab > Run workflow).
+on:
+  push:
+    branches: ["main"]   # with a paths filter: only when these files change
+    tags: ["v*"]         # path filters don't apply to tags: every version tag builds
+    paths: ["Dockerfile", ".dockerignore", "vcpkg.json", "CMakeLists.txt", ".github/workflows/docker.yml"]
+  pull_request:
+    paths: ["Dockerfile", ".dockerignore", "vcpkg.json", "CMakeLists.txt", ".github/workflows/docker.yml"]
+  workflow_dispatch:
+
+jobs:
+  build-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build (includes the unit tests)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: rtvm:ci
+      - name: Image size
+        run: docker images rtvm:ci
+      - name: Entry script runs (no data needed)
+        run: docker run --rm rtvm:ci nope || [ $? -eq 2 ]   # the usage message exits with 2

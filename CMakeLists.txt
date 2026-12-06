@@ -23,7 +23,7 @@ if(NOT EXISTS "${ORT_DIR}/.done")
     file(DOWNLOAD "${ORT_URL}" "${ORT_DIR}.nupkg"
          EXPECTED_HASH SHA256=${ORT_SHA256} SHOW_PROGRESS)
     file(ARCHIVE_EXTRACT INPUT "${ORT_DIR}.nupkg" DESTINATION "${ORT_DIR}"
-         PATTERNS "build/native/include/*" "runtimes/linux-x64/*"
+         PATTERNS "build/native/include/*" "runtimes/linux-x64/*" "runtimes/linux-arm64/*"
                   "runtimes/osx-arm64/*" "runtimes/win-x64/*")
     file(REMOVE "${ORT_DIR}.nupkg")
     file(TOUCH "${ORT_DIR}/.done")
@@ -33,6 +33,9 @@ if(APPLE)
     set(ORT_LIB_DIR "${ORT_DIR}/runtimes/osx-arm64/native")
 elseif(WIN32)
     set(ORT_LIB_DIR "${ORT_DIR}/runtimes/win-x64/native")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    # ARM Linux: e.g. Docker on Apple Silicon builds linux/arm64.
+    set(ORT_LIB_DIR "${ORT_DIR}/runtimes/linux-arm64/native")
 else()
     set(ORT_LIB_DIR "${ORT_DIR}/runtimes/linux-x64/native")
 endif()
