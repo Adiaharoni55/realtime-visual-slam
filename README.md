@@ -10,6 +10,8 @@ https://github.com/user-attachments/assets/34d6c002-582b-4097-b41e-c2e86d133bc8
 
 ![The room map of TUM fr1/room in Rerun: obstacles rise to their height, colored by furniture label (red: chairs), walls in teal, an A* path in green for a 14 cm robot, and the narrowest point (magenta ring). Right: the same map from above.](docs/images/fr1_room_map_rerun.png)
 
+*The room map of TUM fr1/room in Rerun: obstacles at their height, colored by furniture label (red: chairs), walls in teal, an A\* path for a 14 cm robot, and the narrowest point (magenta ring); right, the same map from above.*
+
 **Open the recordings in your browser** (Rerun web viewer, nothing to install):
 
 - [fr2/desk: tracking and the loop-closure snap](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr2_desk.rrd) (40 MB)
@@ -30,7 +32,7 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 | Room map vs. motion-capture map (fr1/room) | Occupied cells IoU 0.91 within 5 cm; walls 10.6 cm / 1.2° |
 | Real time (fr2/desk, BA + loop closure) | 50 → 120 FPS, worst pause 128 → 15 ms, same ATE |
 | With masking, simulated 30 FPS camera (fr3) | 23 FPS tracked, 20% of frames dropped, 86 ms latency |
-| Reproducible | One Docker command for the ATE tables; CI on Linux, macOS and Windows, plus ThreadSanitizer |
+| Tested and reproducible | 181 unit tests; CI on Linux, macOS and Windows, plus ThreadSanitizer; one Docker command for the ATE tables |
 
 ## How it works
 
@@ -62,7 +64,7 @@ ATE (RMSE, cm) on TUM RGB-D, evaluated with [evo](https://github.com/MichaelGrup
 
 Speed: odometry alone takes ~15 ms per frame; with BA and loop closure, see [Real-time performance](#real-time-performance).
 
-**Loop closure** cuts the error by 2.9× on fr2/desk and 3.1× on fr1/room. Bag-of-words finds the revisited places, and PnP verification rejected all 12 false candidates on fr1/room (0–7 inliers). It isn't sufficient everywhere: on fr3/structure_texture_far, one false loop (2.3 m and 46° wrong) passed with 51 inliers and pushed ATE to 41.7 cm. A consistency check against odometry now rejects it; it rejects no loop on the four sequences above.
+**Loop closure** alone cuts the error by 2.9× on fr2/desk and 3.1× on fr1/room (3.3× there with BA). Bag-of-words finds the revisited places, and PnP verification rejected all 12 false candidates on fr1/room (0–7 inliers). It isn't sufficient everywhere: on fr3/structure_texture_far, one false loop (2.3 m and 46° wrong) passed with 51 inliers and pushed ATE to 41.7 cm. A consistency check against odometry now rejects it; it rejects no loop on the four sequences above.
 
 ![Accepted loop candidates on the true path of fr2/desk](docs/images/fr2_desk_loop_pairs.png)
 ![fr2/desk with loop closure: the loop closes](docs/images/fr2_desk_map_loop.png)
@@ -181,7 +183,7 @@ Both platforms are deterministic (repeated runs are byte-identical), and the dif
 - **Unknown = blocked:** the robot's limit can come from what was filmed rather than from the room: the widest robot that fits has a radius of 0.141 m, limited by a patch of floor the camera never saw.
 - **The room's width isn't measurable:** the right wall was seen above 1.5 m in only 121 cells.
 - **Manhattan walls:** segments that don't snap to the room's right angles are treated as furniture.
-- **People in the map** were only checked on fr1/room, where a person appears briefly.
+- **People in the map:** leaving them out was only checked on fr1/room, where one person stands in front of the camera for about 3 seconds (frames 760–840). A sequence with people walking through the room is untested.
 - **Async BA:** keyframes created after a BA snapshot aren't moved along with its result (no measurable ATE effect). Loop detection stays on the tracking thread (~2–3 ms), and the pose graph runs once at the end.
 
 More, with measurements: [failure analysis](docs/failure-analysis.md).
@@ -292,6 +294,6 @@ MIT
 | 6. Occupancy map of a room: floor plane, log-odds grid, walls, labeled furniture, A\* paths | ✅ Done (v0.4) |
 | 7. Visualization and demo: Rerun recordings of three sequences, viewable in the browser | ✅ Done (v0.5) |
 | 8. Real-time performance: multithreading, profiling, latency table, live streaming to Rerun | ✅ Done (v0.6) |
-| 9. Results: Docker, design document, final README | In progress (v1.0) |
+| 9. Results: Docker, design document, final README | ✅ Done (v1.0) |
 
 </details>
