@@ -24,4 +24,13 @@ Pose relativePose(const Pose& a, const Pose& b) {
     return a.inverse() * b;
 }
 
+Pose followKeyframe(const Pose& kf_old, const Pose& kf_new, const Pose& cur_old) {
+    // kf_old^-1 * cur_old is never exactly the identity, even for equal poses (round-off), so
+    // the common case is handled exactly: sync BA then gives the same bytes as before.
+    if (cur_old.matrix() == kf_old.matrix()) {
+        return kf_new;
+    }
+    return kf_new * relativePose(kf_old, cur_old);
+}
+
 }  // namespace rtvm

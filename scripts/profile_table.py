@@ -107,3 +107,11 @@ if pipelined:
           " q2 mostly full: tracking is.")
 print(f"track(): {d['ms_track'].mean():.2f} ms mean, its stages add up to "
       f"{track_parts.mean():.2f} ms")
+if "ba_delay" in names and (d["ba_delay"] >= 0).any():
+    # Async BA (--backend async): "local BA" above is then only the snapshot and applying a
+    # result on the tracking thread; the solve runs on the back end.
+    delay = d["ba_delay"][d["ba_delay"] >= 0]
+    print(f"Async BA: {len(delay)} results applied, {int(d['ba_dropped'].sum())} jobs dropped "
+          f"(replaced by a newer one); delay from keyframe to applied result: mean "
+          f"{delay.mean():.1f} frames, p95 {np.percentile(delay, 95):.0f}, max {delay.max():.0f}")
+    print("  (the result of the last job is applied by finish(), after the last frame: not counted)")

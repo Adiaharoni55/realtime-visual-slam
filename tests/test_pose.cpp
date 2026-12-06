@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+
+#include <cmath>
 #include "rtvm/pose.hpp"
 
 // TUM quaternion (0, 0, 0, 1) means "no rotation": the pose is just a shift to (1, 2, 3).
@@ -38,4 +40,48 @@ TEST(PoseTest, PoseFromTumRotatesCorrectly){
     EXPECT_NEAR(result.x(), 0.0, 1e-9);
     EXPECT_NEAR(result.y(), 1.0, 1e-9);
     EXPECT_NEAR(result.z(), 0.0, 1e-9);
+}
+
+// followKeyframe: the current pose keeps its pose relative to the keyframe when the keyframe moves.
+
+TEST(PoseTest, FollowKeyframeThatDidNotMove) {
+    const rtvm::Pose kf = rtvm::poseFromTum(1.0, 2.0, 3.0, 0.1, 0.2, 0.3, 0.9);
+    const rtvm::Pose cur = rtvm::poseFromTum(1.5, 2.0, 2.0, 0.0, 0.3, 0.1, 0.95);
+    const rtvm::Pose result = rtvm::followKeyframe(kf, kf, cur);
+    EXPECT_TRUE(result.isApprox(cur, 1e-12));
+}
+
+TEST(PoseTest, FollowKeyframeThatMovedByATranslation) {
+    // The keyframe shifts by t (no rotation): the current pose shifts by the same t.
+    const rtvm::Pose kf_old = rtvm::poseFromTum(1.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.95);
+    rtvm::Pose kf_new = kf_old;
+    const Eigen::Vector3d t(0.1, -0.2, 0.05);
+    kf_new.translation() += t;
+    const rtvm::Pose cur_old = rtvm::poseFromTum(2.0, 1.0, 0.5, 0.1, 0.0, 0.0, 0.99);
+
+    const rtvm::Pose cur_new = rtvm::followKeyframe(kf_old, kf_new, cur_old);
+    EXPECT_TRUE(cur_new.linear().isApprox(cur_old.linear(), 1e-12));
+    EXPECT_TRUE(cur_new.translation().isApprox(cur_old.translation() + t, 1e-12));
+}
+
+TEST(PoseTest, FollowKeyframeThatRotated) {
+    // The keyframe at (1, 0, 0) turns 90 degrees about z; the current camera is 1 m in front
+    // of it along x, at (2, 0, 0). It swings around the keyframe to (1, 1, 0) and turns too.
+    const rtvm::Pose kf_old = rtvm::poseFromTum(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+    const double s = std::sqrt(0.5);
+    const rtvm::Pose kf_new = rtvm::poseFromTum(1.0, 0.0, 0.0, 0.0, 0.0, s, s);   // 90 deg about z
+    const rtvm::Pose cur_old = rtvm::poseFromTum(2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+
+    const rtvm::Pose cur_new = rtvm::followKeyframe(kf_old, kf_new, cur_old);
+    EXPECT_TRUE(cur_new.translation().isApprox(Eigen::Vector3d(1.0, 1.0, 0.0), 1e-12));
+    EXPECT_TRUE(cur_new.linear().isApprox(kf_new.linear(), 1e-12));
+    // Unchanged relative to the keyframe.
+    EXPECT_TRUE(rtvm::relativePose(kf_new, cur_new)
+                    .isApprox(rtvm::relativePose(kf_old, cur_old), 1e-12));
+}
+
+TEST(PoseTest, FollowKeyframeIsExactWhenTheFrameIsTheKeyframe) {
+    const rtvm::Pose kf_old = rtvm::poseFromTum(1.0, 2.0, 3.0, 0.1, 0.2, 0.3, 0.9);
+    const rtvm::Pose kf_new = rtvm::poseFromTum(1.1, 2.0, 3.0, 0.1, 0.2, 0.3, 0.9);
+    EXPECT_EQ(rtvm::followKeyframe(kf_old, kf_new, kf_old).matrix(), kf_new.matrix());
 }

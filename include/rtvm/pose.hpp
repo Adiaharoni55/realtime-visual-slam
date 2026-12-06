@@ -16,4 +16,11 @@ Pose poseFromTum(double tx, double ty, double tz,
 // How the camera moved from pose a to pose b, seen from a: a^-1 * b
 Pose relativePose(const Pose& a, const Pose& b);
 
+// A pose tracked relative to a keyframe, after that keyframe moved (e.g. bundle adjustment
+// refined it): keeps the same pose relative to the keyframe, so it moves along with it.
+//   kf_new * kf_old^-1 * cur_old
+// If cur_old is exactly kf_old (the current frame is the keyframe itself), returns kf_new
+// exactly, without round-off.
+Pose followKeyframe(const Pose& kf_old, const Pose& kf_new, const Pose& cur_old);
+
 }  // namespace rtvm

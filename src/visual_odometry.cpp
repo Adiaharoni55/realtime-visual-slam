@@ -31,7 +31,56 @@ bool loopConsistentWithOdometry(const Pose& predicted, const Pose& measured,
 }
 
 VisualOdometry::VisualOdometry(PinholeCamera camera, VoParams params)
-    : camera_(std::move(camera)), params_(params) {}
+    : camera_(std::move(camera)), params_(params) {
+    if (!params_.local_ba || !params_.async_ba) return;
+
+    // The back end: solves BA jobs, one at a time, as they come.
+    // Job queue capacity 1, drop oldest: if a new keyframe's job arrives while an older one
+    // still waits, only the new one matters (its window is newer). The job being solved isn't
+    // in the queue, so it always finishes.
+    ba_jobs_ = std::make_unique<BoundedQueue<LocalBaJob>>(1);
+    ba_results_ = std::make_unique<BoundedQueue<LocalBaResult>>(1);
+    // The thread gets copies of what it needs, and the two queues: nothing else is shared.
+    // (Not `this`: every other member belongs to the tracking thread.)
+    ba_thread_ = std::thread([jobs = ba_jobs_.get(), results = ba_results_.get(),
+                              camera = camera_, noise = params_.ba_depth_noise,
+                              threads = params_.ceres_threads] {
+        try {
+            while (std::optional<LocalBaJob> job = jobs->pop()) {   // until closed and drained
+                // Waits while the previous result hasn't been taken yet (at most ~one frame).
+                if (!results->push(solveLocalBa(*job, camera, noise, threads))) break;
+            }
+        } catch (...) {
+            // An exception leaving a thread's function terminates the program: send it to the
+            // tracking thread instead, which rethrows it in applyBaResult.
+            LocalBaResult failed;
+            failed.error = std::current_exception();
+            results->push(std::move(failed));
+        }
+        results->close();   // finish(): no more results will come
+    });
+}
+
+VisualOdometry::~VisualOdometry() {
+    if (!ba_thread_.joinable()) return;   // sync, or finish() already ran
+    // Wake the back end wherever it waits (pop on jobs, push on results), then wait for it.
+    // A destructor must not throw, so a pending result or error is simply dropped.
+    ba_jobs_->close();
+    ba_results_->close();
+    ba_thread_.join();
+}
+
+void VisualOdometry::finish() {
+    if (!ba_thread_.joinable()) return;
+    ba_jobs_->close();   // the back end solves the job still waiting (if any), then stops
+    // Take results until the back end closes the result queue. Taking them is also what lets
+    // it go on: it may be waiting to push into a full result queue.
+    while (std::optional<LocalBaResult> result = ba_results_->pop()) {
+        ba_delay_frames_ += static_cast<int>(anchors_.size()) - result->frame;
+        applyBaResult(*result);   // throws a back-end error: the destructor still joins
+    }
+    ba_thread_.join();
+}
 
 void VisualOdometry::enableLoopDetection(const std::string& vocabulary_path, LoopParams params) {
     loop_detector_ = std::make_unique<LoopDetector>(vocabulary_path, params);
@@ -161,6 +210,12 @@ void VisualOdometry::setKeyframe(FrameFeatures&& features, const cv::Mat& depth,
 
 Pose VisualOdometry::track(const cv::Mat& gray, const cv::Mat& depth, const cv::Mat& static_mask) {
     last_stats_ = TrackStats{};   // first: the timers below add to it
+    if (ba_thread_.joinable()) {
+        // Async BA: if a result is ready, apply it before this frame is tracked, so it's
+        // tracked against the refined keyframe.
+        ScopedTimer timer(last_stats_.ms_ba);
+        applyReadyBaResult();
+    }
     FrameFeatures current;
     {
         ScopedTimer timer(last_stats_.ms_orb);
@@ -279,12 +334,35 @@ MapStats VisualOdometry::mapStats() const {
 }
 
 void VisualOdometry::localBundleAdjust() {
-    const auto start = std::chrono::steady_clock::now();   // for baSeconds()
+    std::optional<LocalBaJob> job = makeBaJob();
+    if (!job) return;
+    if (!ba_thread_.joinable()) {
+        // Sync: solve now; track() waits for it.
+        applyBaResult(solveLocalBa(*job, camera_, params_.ba_depth_noise, params_.ceres_threads));
+        return;
+    }
+    // Async: hand it over and go on tracking. Never waits: a job still waiting is replaced.
+    const std::size_t dropped_before = ba_jobs_->dropped();
+    ba_jobs_->pushDropOldest(std::move(*job));
+    // Only this thread pushes, so the difference is exactly this push's drop.
+    last_stats_.ba_job_dropped = ba_jobs_->dropped() > dropped_before;
+    ba_jobs_dropped_ += last_stats_.ba_job_dropped ? 1 : 0;
+}
 
+void VisualOdometry::applyReadyBaResult() {
+    std::optional<LocalBaResult> result = ba_results_->tryPop();
+    if (!result) return;   // the back end is still working (or idle): go on
+    // This frame's index is anchors_.size(): it gets its anchor at the end of track().
+    last_stats_.ba_applied_delay = static_cast<int>(anchors_.size()) - result->frame;
+    ba_delay_frames_ += last_stats_.ba_applied_delay;
+    applyBaResult(*result);
+}
+
+std::optional<LocalBaJob> VisualOdometry::makeBaJob() const {
     // 1. Which keyframes are free: the newest ba_window ones (never 0 or 1).
     const int n = static_cast<int>(keyframes_.size());
     const int first_free = std::max(2, n - params_.ba_window);
-    if (first_free >= n) return;                                 // nothing to adjust yet
+    if (first_free >= n) return std::nullopt;                    // nothing to adjust yet
 
     // 2. The points seen by the free keyframes and observed at least twice in total
     //    (a point seen once gives BA nothing to compare).
@@ -298,7 +376,7 @@ void VisualOdometry::localBundleAdjust() {
             }
         }
     }
-    if (point_ids.empty()) return;
+    if (point_ids.empty()) return std::nullopt;
 
     // 3. Every keyframe that observes one of those points: the free ones, plus older
     //    (fixed) ones that add constraints. Sorted oldest first.
@@ -319,7 +397,7 @@ void VisualOdometry::localBundleAdjust() {
     //    fixed pose can't pin down the scale. Points are continued only from the previous
     //    keyframe, so often only one keyframe outside the window sees them; then the oldest
     //    window keyframes in the problem are fixed too, until there are two.
-    if (kf_ids.size() < 3) return;                    // need two fixed and at least one free
+    if (kf_ids.size() < 3) return std::nullopt;       // need two fixed and at least one free
     int fix_below = first_free;                       // keyframes with id < fix_below don't move
     if (kf_ids[1] >= fix_below) {
         fix_below = kf_ids[1] + 1;
@@ -341,41 +419,90 @@ void VisualOdometry::localBundleAdjust() {
         fixed[i] = kf_ids[i] < fix_below || observation_count[i] < params_.ba_min_observations;
         any_free = any_free || !fixed[i];
     }
-    if (!any_free) return;
+    if (!any_free) return std::nullopt;
 
-    // 5. Build the problem and solve.
-    BundleAdjuster ba(camera_, params_.ba_depth_noise);
-    for (std::size_t i = 0; i < kf_ids.size(); ++i) {
-        ba.addPose(graph_.pose(kf_ids[i]), fixed[i]);
+    // 5. Copy it all out: from here on the job doesn't depend on the map.
+    LocalBaJob job;
+    job.frame = static_cast<int>(anchors_.size());    // this frame's index
+    job.fixed = std::move(fixed);
+    job.poses.reserve(kf_ids.size());
+    for (int id : kf_ids) {
+        job.poses.push_back(graph_.pose(id));
     }
+    job.points.reserve(point_ids.size());
     for (int m : point_ids) {
-        ba.addPoint(map_points_[m].position);
+        job.points.push_back(map_points_[m].position);
     }
     for (int j = 0; j < static_cast<int>(point_ids.size()); ++j) {
         for (const auto& [kf, kp] : map_points_[point_ids[j]].observations) {
             // RGB-D: the measured depth at this keypoint (raw pixel), 0 if there's no reading.
+            // Read here, as a number: the depth image stays with the keyframe.
             const Keyframe& k = keyframes_[kf];
             const double depth = depthAt(k.depth, k.features.keypoints[kp].pt).value_or(0.0);
-            ba.addObservation(kf_to_ba.at(kf), j, k.undistorted[kp], depth);
+            job.observations.push_back({kf_to_ba.at(kf), j, k.undistorted[kp], depth});
         }
     }
-    ba.optimize(2.0, params_.ceres_threads);
+    job.keyframe_ids = std::move(kf_ids);
+    job.point_ids = std::move(point_ids);
+    return job;
+}
 
-    // 6. Write back: free poses to the graph, points to the map, then the current state.
-    for (int i = 0; i < static_cast<int>(kf_ids.size()); ++i) {
-        if (!fixed[i]) graph_.setPose(kf_ids[i], ba.pose(i));
+LocalBaResult solveLocalBa(const LocalBaJob& job, const PinholeCamera& camera,
+                           double depth_noise, int num_threads) {
+    const auto start = std::chrono::steady_clock::now();
+    BundleAdjuster ba(camera, depth_noise);
+    for (std::size_t i = 0; i < job.poses.size(); ++i) {
+        ba.addPose(job.poses[i], job.fixed[i]);
     }
-    for (int j = 0; j < static_cast<int>(point_ids.size()); ++j) {
-        map_points_[point_ids[j]].position = ba.point(j);
+    for (const Eigen::Vector3d& p : job.points) {
+        ba.addPoint(p);
     }
-    // The newest keyframe is in the window, so its pose may have changed; right now the
-    // current frame is that keyframe. (trajectory() follows automatically: frames are stored
-    // relative to their keyframe's graph pose.)
+    for (const LocalBaJob::Observation& o : job.observations) {
+        ba.addObservation(o.pose, o.point, o.pixel, o.depth);
+    }
+    ba.optimize(2.0, num_threads);
+
+    LocalBaResult result;
+    result.frame = job.frame;
+    result.keyframe_ids = job.keyframe_ids;
+    result.fixed = job.fixed;
+    result.point_ids = job.point_ids;
+    for (int i = 0; i < ba.numPoses(); ++i) result.poses.push_back(ba.pose(i));
+    for (int j = 0; j < ba.numPoints(); ++j) result.points.push_back(ba.point(j));
+    result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return result;
+}
+
+void VisualOdometry::applyBaResult(const LocalBaResult& result) {
+    if (result.error) std::rethrow_exception(result.error);   // the back end failed
+
+    // Free poses to the graph, points to the map. Keyframes and map points are never removed,
+    // so every id still exists, even if tracking went on since the snapshot; checked anyway.
+    // (Async: the newer keyframes and points made since then stay as they are; the next job
+    // includes them.)
+    const int num_keyframes = graph_.numNodes();
+    const int num_points = static_cast<int>(map_points_.size());
+    for (std::size_t i = 0; i < result.keyframe_ids.size(); ++i) {
+        const int id = result.keyframe_ids[i];
+        if (id < 0 || id >= num_keyframes) throw std::logic_error("BA result: unknown keyframe");
+        if (!result.fixed[i]) graph_.setPose(id, result.poses[i]);
+    }
+    for (std::size_t j = 0; j < result.point_ids.size(); ++j) {
+        const int m = result.point_ids[j];
+        if (m < 0 || m >= num_points) throw std::logic_error("BA result: unknown map point");
+        map_points_[m].position = result.points[j];
+    }
+
+    // The current pose was tracked relative to its keyframe; if BA moved that keyframe, the
+    // current pose moves with it. Sync: the current frame is that keyframe. Async: tracking
+    // may have moved on, also to a newer keyframe that wasn't in the job (then nothing moves).
+    // (trajectory() follows automatically: frames are stored relative to their keyframe.)
+    const Pose keyframe_old = keyframe_pose_;
     keyframe_pose_ = graph_.pose(keyframe_id_);
-    pose_ = keyframe_pose_;
+    pose_ = followKeyframe(keyframe_old, keyframe_pose_, pose_);
 
     ++ba_runs_;
-    ba_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    ba_seconds_ += result.seconds;
 }
 
 } // namespace rtvm

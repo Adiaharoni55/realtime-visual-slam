@@ -30,7 +30,7 @@ void printUsage(const char* program) {
     std::cerr << "Usage: " << program
               << " <TUM folder> <camera yaml>"
               << " [max_translation_m] [max_rotation_deg] [min_inliers]"
-              << " [--vocab <file>] [--ba]"
+              << " [--vocab <file>] [--ba] [--backend sync|async]"
               << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>] [--viz-light]"
               << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]"
               << " [--pipeline] [--queue-size <n>] [--max-frames <n>]\n";
@@ -76,6 +76,8 @@ int main(int argc, char** argv) {
     int queue_size = 1;       // --queue-size: capacity of each pipeline queue. 1: same
                               // throughput as 4 on fr2 and fr3, half the latency.
     int max_frames = 0;       // --max-frames: only the first n frames (after --start), 0 = all
+    bool async_ba = false;    // --backend async: local BA on a back-end thread (with --ba);
+                              // sync (default): inside track(), which waits for it
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--vocab") {
@@ -123,6 +125,17 @@ int main(int argc, char** argv) {
                 return 1;
             }
             (arg == "--max-frames" ? max_frames : queue_size) = std::stoi(argv[++i]);
+        } else if (arg == "--backend") {
+            if (i + 1 >= argc) {   // no mode after --backend
+                printUsage(argv[0]);
+                return 1;
+            }
+            const std::string mode = argv[++i];
+            if (mode != "sync" && mode != "async") {
+                std::cerr << "--backend must be sync or async, got " << mode << '\n';
+                return 1;
+            }
+            async_ba = mode == "async";
         } else if (arg == "--pipeline") {
             pipeline = true;
         } else if (arg == "--ba") {
@@ -175,6 +188,7 @@ int main(int argc, char** argv) {
     if (positional.size() > 4) params.min_inliers      = std::stoi(positional[4]);
     params.local_ba = local_ba;
     params.ceres_threads = ceres_threads;
+    params.async_ba = async_ba;
     if (cv_threads >= 0) cv::setNumThreads(cv_threads);   // 0 or 1: OpenCV runs single-threaded
 
     std::cout << "Threads: Ceres " << ceres_threads << ", ONNX Runtime "
@@ -189,7 +203,9 @@ int main(int argc, char** argv) {
     std::cout << "Keyframe thresholds: " << params.max_translation << " m, "
               << params.max_rotation_deg << " deg, " << params.min_inliers << " inliers\n";
     std::cout << "Local BA: "
-              << (params.local_ba ? "on (window " + std::to_string(params.ba_window) + ")" : "off")
+              << (params.local_ba ? "on (window " + std::to_string(params.ba_window) + ", " +
+                                        (async_ba ? "async" : "sync") + ")"
+                                  : std::string("off"))
               << '\n';
 
     auto frames = rtvm::associateTum(rtvm::readTumFileList(dir + "/rgb.txt"),
@@ -263,7 +279,10 @@ int main(int argc, char** argv) {
         // q1, q2: how many frames waited in each queue when this one reached tracking
         // (pipeline only, 0 otherwise).
         << ",ms_load,ms_segment,ms_track,ms_orb,ms_match,ms_pnp,ms_keyframe,ms_loop_detect"
-           ",ms_loop_verify,ms_ba,ms_viz,ms_total,ms_done,q1,q2\n";
+           ",ms_loop_verify,ms_ba,ms_viz,ms_total,ms_done,q1,q2"
+        // Async BA: ba_delay = a result was applied this frame, made this many frames ago
+        // (-1 = none); ba_dropped = this frame's BA job replaced one that was still waiting.
+           ",ba_delay,ba_dropped\n";
 
     // The color image is needed only for masking or the viewer.
     bool need_color = static_cast<bool>(segmenter);
@@ -352,7 +371,9 @@ int main(int argc, char** argv) {
             << ms_total         << ','
             << ms_done          << ','
             << fill.q1          << ','
-            << fill.q2          << '\n';
+            << fill.q2          << ','
+            << s.ba_applied_delay << ','
+            << s.ba_job_dropped << '\n';
 
         if (i % 100 == 0) {
             std::cout << "Frame " << i << " / " << frames.size() << '\n';
@@ -382,6 +403,8 @@ int main(int argc, char** argv) {
             track(std::move(p), rtvm::PipelineFill{});
         }
     }
+    // Async BA: wait for the last job and apply it (no-op in sync mode).
+    vo.finish();
     auto end = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(end - start).count();
 
@@ -457,11 +480,18 @@ int main(int argc, char** argv) {
     }
 #endif
     if (params.local_ba) {
-        // BA runs inside track() (synchronously), so it's part of the time per frame above.
+        // Sync: BA runs inside track(), so it's part of the time per frame above.
+        // Async: it runs on the back end, next to tracking.
         std::cout << "Local BA: " << vo.baRuns() << " runs, " << vo.baSeconds() << " s total ("
                   << (vo.baRuns() > 0 ? 1000.0 * vo.baSeconds() / vo.baRuns() : 0.0)
                   << " ms per run, " << 1000.0 * vo.baSeconds() / frames.size()
                   << " ms per frame on average)\n";
+        if (async_ba) {
+            std::cout << "  async: " << vo.baJobsDropped() << " jobs dropped (replaced by a newer one), "
+                      << "results applied on average "
+                      << (vo.baRuns() > 0 ? static_cast<double>(vo.baDelayFrames()) / vo.baRuns() : 0.0)
+                      << " frames after their keyframe\n";
+        }
     }
     std::cout
               << "Saved " << (output_dir / "trajectory_vo.txt").string() << ", "

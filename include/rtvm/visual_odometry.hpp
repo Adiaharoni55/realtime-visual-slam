@@ -1,11 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <memory>
+#include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "rtvm/bounded_queue.hpp"
 #include "rtvm/camera.hpp"
 #include "rtvm/features.hpp"
 #include "rtvm/loop_detector.hpp"
@@ -35,7 +39,46 @@ struct VoParams {
                                                     // the problem is fixed, not free (else degenerate)
     double ba_depth_noise = 0.01;                   // depth sigma = this * z^2 (see BundleAdjuster)
     int ceres_threads = 1;                          // CPU threads for local BA and the pose graph
+    // Where local BA is solved. false (sync): inside track(), which waits for it.
+    // true (async): on a back-end thread, on a copy of the window; track() goes on and applies
+    // the result at the start of a later frame (results then depend on timing).
+    bool async_ba = false;
 };
+
+// One local BA problem, copied out of the map (a snapshot), so it can be solved anywhere,
+// e.g. on another thread, while tracking goes on changing the map.
+// Plain numbers only: no cv::Mat (a cv::Mat copy shares its pixels) and no references.
+struct LocalBaJob {
+    int frame = 0;                              // the frame it was made at (to measure delay)
+    std::vector<int> keyframe_ids;              // graph ids, in BA pose order
+    std::vector<Pose> poses;                    // their poses at snapshot time
+    std::vector<bool> fixed;                    // per pose: may BA move it?
+    std::vector<int> point_ids;                 // map point ids, in BA point order
+    std::vector<Eigen::Vector3d> points;        // their positions at snapshot time
+    struct Observation {
+        int pose;                               // index into keyframe_ids
+        int point;                              // index into point_ids
+        Eigen::Vector2d pixel;                  // undistorted
+        double depth;                           // measured depth (m), 0 = none
+    };
+    std::vector<Observation> observations;
+};
+
+// The solved job: refined poses and points, by the same ids.
+struct LocalBaResult {
+    int frame = 0;                              // the job's frame
+    std::vector<int> keyframe_ids;
+    std::vector<Pose> poses;
+    std::vector<bool> fixed;                    // fixed poses come back unchanged
+    std::vector<int> point_ids;
+    std::vector<Eigen::Vector3d> points;
+    double seconds = 0.0;                       // solve time
+    std::exception_ptr error;                   // set if solving threw (back end only)
+};
+
+// Solves a job with Ceres. Touches nothing but its arguments: safe on any thread.
+LocalBaResult solveLocalBa(const LocalBaJob& job, const PinholeCamera& camera,
+                           double depth_noise, int num_threads);
 
 // True if a loop's measured relative pose agrees with odometry's prediction within a tolerance
 // that grows with the path length between the two keyframes (the loop_* fields of params).
@@ -64,7 +107,13 @@ struct TrackStats {
     double ms_keyframe = 0.0;                       // keyframe bookkeeping (graph, map points)
     double ms_loop_detect = 0.0;                    // BoW query + adding to the database
     double ms_loop_verify = 0.0;                    // matching + PnP against the loop candidate
-    double ms_ba = 0.0;                             // local bundle adjustment
+    double ms_ba = 0.0;                             // local bundle adjustment (async: only the
+                                                    // snapshot and applying a result)
+
+    // Local BA (async only; sync applies every result at once)
+    int ba_applied_delay = -1;                      // a result was applied this frame: how many
+                                                    // frames after its job was made, else -1
+    bool ba_job_dropped = false;                    // this frame's job replaced one still waiting
 };
 
 // What became of each keypoint of the last frame, matched against the current keyframe.
@@ -115,6 +164,12 @@ struct LoopRecord {
 class VisualOdometry {
 public:
     explicit VisualOdometry(PinholeCamera camera, VoParams params = {});
+    // Stops the back-end thread (async BA), without applying what it still has.
+    ~VisualOdometry();
+
+    // Not copyable or movable: owns a thread (async BA) and the queues it uses.
+    VisualOdometry(const VisualOdometry&) = delete;
+    VisualOdometry& operator=(const VisualOdometry&) = delete;
 
     // Process the next frame (grayscale image + 16-bit TUM depth image).
     // static_mask (CV_8U): features only where it's non-zero (255 = static background,
@@ -138,17 +193,25 @@ public:
     // Optimizes the pose graph (uses the loop edges). Chain edges are first re-measured from the
     // current poses, so poses refined by local BA aren't pulled back to the old PnP values.
     // Afterwards trajectory() returns the corrected poses. Call once, at the end.
-    // Tracking state isn't updated.
+    // Tracking state isn't updated. Calls finish() first.
     void optimize() {
+        finish();
         graph_.refreshChainEdges();
         graph_.optimize(params_.ceres_threads);
     }
 
+    // Async BA: waits for the job still waiting or being solved, applies its result, and stops
+    // the back-end thread. Call after the last track(): until then the newest keyframes may not
+    // be refined yet. No-op in sync mode and when called again. Rethrows a back-end error.
+    void finish();
+
     // Getters
     int failures() const { return failures_; }
     int loopEdges() const { return loop_edges_; }
-    int baRuns() const { return ba_runs_; }              // how many local BAs were solved
-    double baSeconds() const { return ba_seconds_; }     // their total time (s)
+    int baRuns() const { return ba_runs_; }              // how many local BAs were solved and applied
+    double baSeconds() const { return ba_seconds_; }     // their total solve time (s)
+    int baJobsDropped() const { return ba_jobs_dropped_; }   // async: replaced by a newer job
+    int baDelayFrames() const { return ba_delay_frames_; }   // async: summed result delays (frames)
     int keyframes() const { return graph_.numNodes(); }
     const TrackStats& lastStats() const { return last_stats_; }
     const FrameKeypoints& lastKeypoints() const { return last_keypoints_; }
@@ -199,6 +262,8 @@ private:
     std::vector<LoopRecord> loops_;   // every accepted loop edge
     int ba_runs_ = 0;
     double ba_seconds_ = 0.0;
+    int ba_jobs_dropped_ = 0;
+    int ba_delay_frames_ = 0;
 
     // Per-frame records
     TrackStats last_stats_;
@@ -210,9 +275,24 @@ private:
     void setKeyframe(FrameFeatures&& features, const cv::Mat& depth,
                     const std::vector<std::pair<int, int>>& associations = {});
 
-    // Bundle adjustment over the newest ba_window keyframes and the map points they see;
-    // writes the refined poses and points back
+    // Bundle adjustment over the newest ba_window keyframes and the map points they see:
+    // sync: makeBaJob, solveLocalBa, applyBaResult, here and now.
+    // async: makeBaJob, and hand the job to the back end.
     void localBundleAdjust();
+    // The snapshot: the window, its points and observations, copied. Empty if there's nothing
+    // to adjust.
+    std::optional<LocalBaJob> makeBaJob() const;
+    // Writes the refined poses and points back, and moves the current pose with its keyframe.
+    void applyBaResult(const LocalBaResult& result);
+    // Async: applies a result if the back end has one ready; never waits.
+    void applyReadyBaResult();
+
+    // Async BA. Tracking thread and back end share only the two queues (they lock inside);
+    // everything else in this class is used by the tracking thread only. Pointers: the queues
+    // stay at their address even if the thread starts before this object is fully built.
+    std::unique_ptr<BoundedQueue<LocalBaJob>> ba_jobs_;          // capacity 1, drop oldest
+    std::unique_ptr<BoundedQueue<LocalBaResult>> ba_results_;    // capacity 1
+    std::thread ba_thread_;                                      // the back end
 };
 
 }  // namespace rtvm

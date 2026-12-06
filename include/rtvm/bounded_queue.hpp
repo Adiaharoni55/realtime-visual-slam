@@ -45,6 +45,24 @@ public:
         return true;
     }
 
+    // Adds an item at the back and never waits: if the queue is full, the oldest item is
+    // dropped to make room (dropped() counts them). For "only the newest matters" data, where
+    // waiting would be worse than losing an old item: a live camera's frames, or BA jobs (a newer
+    // job covers the newer window). Returns false (and drops the item) if the queue is closed.
+    bool pushDropOldest(T item) {
+        std::lock_guard<std::mutex> lock(mutex_);   // no wait(), so lock_guard is enough
+        if (closed_) {
+            return false;
+        }
+        if (items_.size() == capacity_) {
+            items_.pop_front();   // full: the oldest goes
+            ++dropped_;
+        }
+        items_.push_back(std::move(item));
+        not_empty_.notify_one();   // a pop may be sleeping on an empty queue: wake one
+        return true;
+    }
+
     // Takes the oldest item. Waits while the queue is empty. Returns std::nullopt only when the
     // queue is closed and empty: items pushed before close() still come out first.
     std::optional<T> pop() {
@@ -56,6 +74,20 @@ public:
             return std::nullopt;   // closed and drained: no more items, ever
         }
         // Move the item out first: pop_front() returns nothing.
+        T item = std::move(items_.front());
+        items_.pop_front();
+        not_full_.notify_one();   // a slot is free: wake one waiting push
+        return item;
+    }
+
+    // Takes the oldest item if there is one; never waits. Returns std::nullopt when the queue
+    // is empty right now, closed or not (after close(), the remaining items still come out,
+    // as with pop()). For a thread that must not block, e.g. "has a result arrived?" per frame.
+    std::optional<T> tryPop() {
+        std::lock_guard<std::mutex> lock(mutex_);   // no wait(), so lock_guard is enough
+        if (items_.empty()) {
+            return std::nullopt;
+        }
         T item = std::move(items_.front());
         items_.pop_front();
         not_full_.notify_one();   // a slot is free: wake one waiting push
@@ -81,6 +113,12 @@ public:
         return items_.size();
     }
 
+    // How many items pushDropOldest() has dropped so far.
+    std::size_t dropped() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return dropped_;
+    }
+
     // No lock: capacity_ is set in the constructor and never changes.
     std::size_t capacity() const {
         return capacity_;
@@ -93,7 +131,9 @@ private:
     std::size_t capacity_;
     // true after close(): no new items are accepted.
     bool closed_ = false;
-    // protects items_ and closed_
+    // Items pushDropOldest() removed to make room.
+    std::size_t dropped_ = 0;
+    // protects items_, closed_ and dropped_
     mutable std::mutex mutex_;
     // `pop` waits on it, and `push` signals it
     std::condition_variable not_empty_;
