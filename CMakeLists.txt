@@ -215,12 +215,24 @@ target_compile_options(rtvm_warnings INTERFACE
 
 target_link_libraries(rtvm_core PRIVATE rtvm_warnings)
 
-# ---- Sanitizers (Debug builds only) ----
-# Catch memory bugs (ASan) and undefined behavior (UBSan) at runtime.
+# ---- Sanitizers ----
+# Catch memory bugs (ASan) and undefined behavior (UBSan) at runtime, in Debug builds.
 option(RTVM_SANITIZERS "Enable ASan + UBSan in Debug builds" ON)
+# Or find data races between threads (TSan). It can't be combined with ASan (both replace the
+# memory allocator), so it has its own preset: cmake --preset tsan. Any build type: TSan slows
+# the program 5-15x, so it's usually run optimized (the preset uses RelWithDebInfo).
+option(RTVM_TSAN "Build with ThreadSanitizer (instead of ASan + UBSan)" OFF)
 
 add_library(rtvm_sanitizers INTERFACE)
-if(RTVM_SANITIZERS AND NOT MSVC AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+if(RTVM_TSAN AND NOT MSVC)
+    target_compile_options(rtvm_sanitizers INTERFACE
+        -fsanitize=thread
+        -fno-omit-frame-pointer   # gives readable stack traces in race reports
+    )
+    target_link_options(rtvm_sanitizers INTERFACE
+        -fsanitize=thread
+    )
+elseif(RTVM_SANITIZERS AND NOT MSVC AND CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_compile_options(rtvm_sanitizers INTERFACE
         -fsanitize=address,undefined
         -fno-omit-frame-pointer   # gives readable stack traces in error reports

@@ -20,12 +20,17 @@ add_executable(rtvm_tests
     test_walls.cpp
     test_planning.cpp
     test_timing.cpp
+    test_bounded_queue.cpp
 )
+
+# std::thread needs the system thread library (pthreads) on Linux; on macOS this adds nothing.
+find_package(Threads REQUIRED)
 
 # Tests use our library + GoogleTest (gtest_main provides main())
 target_link_libraries(rtvm_tests PRIVATE
     rtvm_core
     GTest::gtest_main
+    Threads::Threads
     rtvm_warnings
     rtvm_sanitizers
 )
