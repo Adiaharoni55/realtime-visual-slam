@@ -20,7 +20,7 @@ What to look at in each: [tour of the recordings](docs/tour.md).
 
 A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the way a robot vacuum does: a top-down occupancy map of walls, furniture and free floor, with paths planned around obstacles. A deep-learning model (ONNX Runtime in C++) segments people, so tracking ignores them, and furniture, so the map is labeled. Every stage is shown in [Rerun](https://rerun.io): the camera view with its features, the trajectory against ground truth, loop closures correcting drift, and the finished map, in recordings that open in a browser. Everything is evaluated against TUM RGB-D ground truth.
 
-> **Status: v0.5, visualization.** Tracking, bundle adjustment, loop closure and person masking work on TUM RGB-D, and a room becomes a top-down map: floor plane, log-odds occupancy grid, labeled furniture, heights, walls and A\* paths. Within one 5 cm cell, the SLAM map's occupied cells overlap the motion-capture map's with an IoU of 0.91. Three Rerun recordings show it all in the browser. Next: real-time performance (Step 8).
+> **Status: v0.6, real time.** Tracking, bundle adjustment, loop closure and person masking work on TUM RGB-D, and a room becomes a top-down map: floor plane, log-odds occupancy grid, labeled furniture, heights, walls and A\* paths. Within one 5 cm cell, the SLAM map's occupied cells overlap the motion-capture map's with an IoU of 0.91. Three Rerun recordings show it all in the browser. Loading, segmentation, tracking and bundle adjustment run on their own threads: fr2/desk runs at 120 FPS with no pause over 16 ms (was 50 FPS with 128 ms pauses), at the same accuracy. Next: final results and Docker (Step 9).
 
 ## Progress
 
@@ -33,8 +33,8 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 | 5. Masking moving objects with a deep-learning model (ONNX Runtime) | ✅ Done (v0.3) |
 | 6. Occupancy map of a room: floor plane, log-odds grid, walls, labeled furniture, A\* paths | ✅ Done (v0.4) |
 | 7. Visualization and demo: Rerun recordings of three sequences, viewable in the browser | ✅ Done (v0.5) |
-| 8. Real-time performance: multithreading, profiling, latency table, live streaming to Rerun | Next (v0.6) |
-| 9. Results: final tables, Docker, design document | Planned (v1.0) |
+| 8. Real-time performance: multithreading, profiling, latency table, live streaming to Rerun | ✅ Done (v0.6) |
+| 9. Results: final tables, Docker, design document | Next (v1.0) |
 
 ## What works today
 
@@ -53,6 +53,7 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 - **Loop consistency check:** a verified loop is accepted only if it agrees with odometry within 0.2 m + 10% of the path in between (and a matching rotation limit: 10° + 3° per meter).
 - **Occupancy map:** floor plane (sequential RANSAC), log-odds grid with ray casting, furniture labels from per-frame votes, a height layer, Manhattan walls, A\* paths with robot inflation, and a cell-by-cell comparison of two maps (IoU). See [Occupancy map](#occupancy-map-step-6).
 - **Rerun visualization:** `rtvm_run_vo --viz` (live) or `--rrd` (recording) logs the camera image with keypoint roles and the person mask, the trajectory against ground truth, keyframes, map points, loop edges, per-frame plots and an event log. At each loop closure, a copy of the pose graph is optimized and the correction is animated in the viewer; tracking itself is unchanged (identical trajectories with and without the viewer). `rtvm_export_cloud --rrd` records the room map in 3D. `--viz-light` keeps published recordings under 50 MB (fr2/desk: 288 → 40 MB).
+- **Real-time threads:** profiling per stage; a pipeline (loading, segmentation and tracking on their own threads, connected by bounded queues); local BA on a back-end thread that solves a copy of the window, so tracking never waits for it; a simulated 30 FPS camera that drops the oldest frame when it can't keep up. Concurrency tests run under ThreadSanitizer in CI. See [Real-time performance](#real-time-performance-step-8).
 - **Person masking:** DeepLabV3-MobileNetV3 exported to ONNX (verified against PyTorch: max difference 1.6e-5), run from C++ with ONNX Runtime (~35 ms per image on CPU; Core ML was slower on this setup). Keypoints are not detected inside the dilated person mask.
 
 ## Results
@@ -148,6 +149,27 @@ Published recordings use `--viz-light`: images every 4th frame at half size (JPE
 
 The live view anchors SLAM to the ground truth at the first frame only, so an early heading error stays visible as an offset of 10–20 cm along the loop; the ATE above is after a best-fit alignment of the whole path. The straight gray segment on the right of fr2/desk is a gap in the motion-capture data.
 
+### Real-time performance (Step 8)
+
+Release build, Apple M4 Pro on AC power. Timings and memory: the median of 5 runs; ATE: mean ± std over the same 5 runs. fr2/desk with local BA and loop closure; fr3/walking_xyz with loop closure and person masking. "Pose gap" is the time between two consecutive poses (the pause a robot would see); "frames > 33 ms" are gaps that miss a 30 FPS budget.
+
+| Config | Throughput | Latency mean / p95 | Pose gap p95 / worst | Frames > 33 ms | Frames dropped | ATE | Peak memory |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fr2: sequential | 49.9 FPS | 20 / 55 ms | 55 / 128 ms | 350 of 2965 | – | 6.11 ± 0.00 cm | 411 MB |
+| fr2: pipeline | 79.1 FPS | 62 / 98 ms | 48 / 112 ms | 301 of 2965 | – | 6.11 ± 0.00 cm | 417 MB |
+| fr2: async BA | 63.1 FPS | 16 / 18 ms | 18 / 21 ms | 0 of 2965 | – | 6.11 ± 0.00 cm | 417 MB |
+| fr2: pipeline + async BA | **120.3 FPS** | 34 / 47 ms | **11 / 15 ms** | **0 of 2965** | – | 6.12 ± 0.00 cm | 428 MB |
+| fr3 + mask: sequential | 15.5 FPS | 64 / 69 ms | 69 / 91 ms | 827 of 827 | – | 15.85 ± 0.00 cm | 590 MB |
+| fr3 + mask: simulated 30 FPS camera | 22.9 FPS | 86 / 106 ms | 53 / 82 ms | 650 of 661 | 20.1% | 9.83 ± 0.41 cm | 549 MB |
+
+**Design.** Loading, segmentation and tracking run as a pipeline: each stage on its own thread, connected by bounded queues, with each frame moved from stage to stage and never shared. Bundle adjustment runs on a back-end thread on a *copy* of its window (snapshot, solve, apply): the back end never sees the map, only the copy and two queues, so the only locks are inside the queue, and tracking applies the result by id at the start of a later frame. With BA solved in place (`--backend sync`), results stay byte-identical to the single-threaded code, and all threaded modes stay within 0.1 mm ATE.
+
+**Throughput isn't latency.** The pipeline overlaps the stages, so throughput rises to the slowest stage's rate (fr2 +59%; fr3 +52%, 15.2 → 23.1 FPS), but read from files, the loader never waits for a camera and every queue stays full: each frame waits behind the ones in front of it, and latency *rises* (fr2: 20 → 62 ms). That's Little's law: latency = frames in flight ÷ throughput. Queues of 1 gave the same throughput as 4 at half the latency. What removed the pauses was moving BA off the tracking thread: the worst gap drops from 128 to 21 ms, below one frame at 30 FPS.
+
+**Is it real-time?** On fr2/desk, yes: 120 FPS, no frame misses 33 ms. On fr3 with person masking, no: segmentation (~43 ms) can't keep up with a 30 FPS camera. With `--realtime`, frames arrive at their recorded timestamps and the oldest waiting frame is dropped when a queue is full: 20% of frames are dropped, the rest are tracked at 23 FPS with 86 ms latency (load, segmentation and tracking, plus waiting for the segmenter to finish the previous frame). Accuracy shows no measurable cost: this configuration is bimodal (10.1 or 15.5 cm in Step 5, depending on which frames become keyframes), and the realtime runs land in the lower mode, the sequential run in the higher one.
+
+The live viewer keeps up too: fr2 with `--pipeline --backend async --viz` runs at 82 FPS with logging at 0.8 ms per frame (one frame of 2965 over 33 ms), so logging stays on the tracking thread. Not done: keyframes created after a BA snapshot aren't moved along with the result (ATE shows no effect), and loop closure stays on the tracking thread, since its detection and verification take ~2–3 ms and the pose graph runs once at the end.
+
 ### Reproduce
 
 ```bash
@@ -210,6 +232,19 @@ rerun output/publish/fr2_desk.rrd
 
 The browser links point to copies on GitHub Pages ([realtime-visual-slam-demo](https://github.com/Adiaharoni55/realtime-visual-slam-demo)): the web viewer can't load files from GitHub release downloads, which don't allow cross-site requests.
 
+Step 8, the real-time table (on AC power: the script refuses to run on battery):
+
+```bash
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml --ba --vocab models/orb_vocab.bin \
+    --pipeline --backend async
+python scripts/profile_table.py            # per-stage times, latency, gaps, queue fill, async BA delay
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg3_walking_xyz configs/tum_fr3.yaml --vocab models/orb_vocab.bin \
+    --mask models/deeplabv3_mobilenet.onnx --realtime
+python scripts/bench_step8.py 5            # the table above, ~25 min; writes output/bench_step8.csv
+cmake --preset tsan && cmake --build --preset tsan
+ctest --test-dir build/tsan -R "Queue|Pipeline|Async|ScopedTimer"   # the concurrency tests under ThreadSanitizer
+```
+
 `--start <frame>` skips the first frames (used for the repeated runs).
 
 ## Pipeline
@@ -226,7 +261,7 @@ The browser links point to copies on GitHub Pages ([realtime-visual-slam-demo](h
 
 ## Tech stack
 
-C++17 · CMake + presets · vcpkg · Eigen · OpenCV · Ceres · DBoW2 · yaml-cpp · ONNX Runtime · GoogleTest · GitHub Actions · ASan / UBSan · evo (Python) · PyTorch (model export only)
+C++17 · std::thread (mutexes, condition variables) · CMake + presets · vcpkg · Eigen · OpenCV · Ceres · DBoW2 · yaml-cpp · ONNX Runtime · GoogleTest · GitHub Actions · ASan / UBSan / TSan · evo (Python) · PyTorch (model export only)
 *Planned:* Rerun, TSan, Instruments / Tracy, Docker
 
 ## Build
