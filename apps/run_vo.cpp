@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "rtvm/camera.hpp"
+#include "rtvm/pipeline.hpp"
 #include "rtvm/tum_dataset.hpp"
 #include "rtvm/visual_odometry.hpp"
 #include "rtvm/segmentation.hpp"
@@ -30,8 +32,24 @@ void printUsage(const char* program) {
               << " [max_translation_m] [max_rotation_deg] [min_inliers]"
               << " [--vocab <file>] [--ba]"
               << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>] [--viz-light]"
-              << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]\n";
+              << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]"
+              << " [--pipeline] [--queue-size <n>] [--max-frames <n>]\n";
 }
+
+// One frame on its way through the stages: load -> segment -> track. In --pipeline mode the
+// stages run on different threads, and the packet is moved from one to the next, never shared.
+struct FramePacket {
+    std::size_t index = 0;   // into the frame list
+    cv::Mat gray;            // for tracking
+    cv::Mat depth;           // 16-bit TUM depth
+    cv::Mat color;           // only if masking or the viewer needs it, else empty
+    cv::Mat person;          // 255 = masked person (dilated), empty without --mask
+    cv::Mat static_mask;     // 255 = static background, empty = features everywhere
+    double masked = 0.0;     // fraction of the image that is masked
+    double ms_load = 0.0;
+    double ms_segment = 0.0;
+    std::chrono::steady_clock::time_point t_start;   // when loading began: for the latency
+};
 
 }  // namespace
 
@@ -52,6 +70,12 @@ int main(int argc, char** argv) {
     int ceres_threads = 4;    // --ceres-threads: local BA and the pose graph (4: BA p95 111 -> 63 ms)
     int ort_threads = 0;      // --ort-threads: segmentation, 0 = ONNX Runtime's default
     int cv_threads = -1;      // --cv-threads: OpenCV's parallel loops, -1 = OpenCV's default
+    bool pipeline = false;    // --pipeline: loading and segmentation on their own threads,
+                              // overlapping with tracking. Without it: one frame after another
+                              // (the reference: both must give identical results).
+    int queue_size = 1;       // --queue-size: capacity of each pipeline queue. 1: same
+                              // throughput as 4 on fr2 and fr3, half the latency.
+    int max_frames = 0;       // --max-frames: only the first n frames (after --start), 0 = all
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--vocab") {
@@ -93,6 +117,14 @@ int main(int argc, char** argv) {
             if (arg == "--ceres-threads") ceres_threads = n;
             else if (arg == "--ort-threads") ort_threads = n;
             else cv_threads = n;
+        } else if (arg == "--max-frames" || arg == "--queue-size") {
+            if (i + 1 >= argc) {   // no number after the flag
+                printUsage(argv[0]);
+                return 1;
+            }
+            (arg == "--max-frames" ? max_frames : queue_size) = std::stoi(argv[++i]);
+        } else if (arg == "--pipeline") {
+            pipeline = true;
         } else if (arg == "--ba") {
             local_ba = true;          // a flag: no value follows
         } else if (arg == "--viz") {
@@ -148,6 +180,11 @@ int main(int argc, char** argv) {
     std::cout << "Threads: Ceres " << ceres_threads << ", ONNX Runtime "
               << (ort_threads > 0 ? std::to_string(ort_threads) : "default") << ", OpenCV "
               << cv::getNumThreads() << '\n';
+    std::cout << "Mode: "
+              << (pipeline ? "pipeline (load | segment | track), queues of " +
+                                 std::to_string(queue_size)
+                           : std::string("sequential"))
+              << '\n';
 
     std::cout << "Keyframe thresholds: " << params.max_translation << " m, "
               << params.max_rotation_deg << " deg, " << params.min_inliers << " inliers\n";
@@ -166,6 +203,17 @@ int main(int argc, char** argv) {
         return 1;
     }
     frames.erase(frames.begin(), frames.begin() + start_frame);
+    if (max_frames < 0) {
+        std::cerr << "--max-frames must be >= 0\n";
+        return 1;
+    }
+    if (queue_size < 1) {
+        std::cerr << "--queue-size must be >= 1\n";
+        return 1;
+    }
+    if (max_frames > 0 && frames.size() > static_cast<std::size_t>(max_frames)) {
+        frames.resize(static_cast<std::size_t>(max_frames));
+    }
     std::cout << "Start frame: " << start_frame << '\n';
     std::cout << "Frames: " << frames.size() << '\n';
 
@@ -206,46 +254,61 @@ int main(int argc, char** argv) {
 
     csv << std::fixed << std::setprecision(6);
     csv << "timestamp,matches,inliers,success,new_keyframe,loop_candidate,loop_score,loop_inliers,loop_accepted,rejected,masked,loop_inconsistent"
-        // Where the frame's time went (ms). ms_total is the whole frame: every stage below,
-        // plus whatever isn't timed separately. ms_track holds ms_orb ... ms_ba.
+        // Where the frame's time went (ms). ms_track holds ms_orb ... ms_ba.
+        // ms_total: the frame's latency, from the start of its loading to the end of its
+        // tracking and logging. Sequential: the sum of the stages (plus anything untimed).
+        // Pipeline: also the time it waited in the queues.
+        // ms_done: when the frame was finished, since the first frame started loading
+        // (throughput = frames / last ms_done; the gaps between frames are the stalls).
+        // q1, q2: how many frames waited in each queue when this one reached tracking
+        // (pipeline only, 0 otherwise).
         << ",ms_load,ms_segment,ms_track,ms_orb,ms_match,ms_pnp,ms_keyframe,ms_loop_detect"
-           ",ms_loop_verify,ms_ba,ms_viz,ms_total\n";
+           ",ms_loop_verify,ms_ba,ms_viz,ms_total,ms_done,q1,q2\n";
 
-    auto start = std::chrono::steady_clock::now();
-    for (std::size_t i = 0; i < frames.size(); ++i) {
-        const auto frame_start = std::chrono::steady_clock::now();   // for ms_total
-        double ms_load = 0.0, ms_segment = 0.0, ms_track = 0.0, ms_viz = 0.0;
-
-        cv::Mat gray, depth, color;
-        {
-            rtvm::ScopedTimer timer(ms_load);
-            gray = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_GRAYSCALE);
-            depth = cv::imread(dir + "/" + frames[i].depth_path, cv::IMREAD_UNCHANGED);
-
-            // The color image, only if something needs it (masking or the viewer).
-            bool need_color = static_cast<bool>(segmenter);
+    // The color image is needed only for masking or the viewer.
+    bool need_color = static_cast<bool>(segmenter);
 #ifdef RTVM_WITH_RERUN
-            need_color = need_color || live_view;
+    need_color = need_color || live_view;
 #endif
-            if (need_color) {
-                color = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_COLOR);
-            }
-        }
 
-        cv::Mat static_mask;   // empty = features everywhere
-        cv::Mat person;        // 255 = masked person (dilated), empty without --mask
-        double masked = 0.0;   // fraction of the image that is masked
-        if (segmenter) {
-            rtvm::ScopedTimer timer(ms_segment);
-            person = segmenter->segment(color);               // 255 = person
-            cv::dilate(person, person, kernel);               // cover the edges too
-            static_mask = 255 - person;                       // 255 = static background
-            masked = 1.0 - static_cast<double>(cv::countNonZero(static_mask)) / static_mask.total();
+    // The three stages. In --pipeline mode each runs on its own thread, so each may use only
+    // its own objects (plus read-only ones):
+    //   load:    the image files                      (loader thread)
+    //   segment: segmenter (the ONNX session), kernel (segmenter thread)
+    //   track:   vo, csv, trajectory, live_view       (main thread)
+    // frames, dir and need_color are only read, by all of them. The packet itself is moved
+    // from stage to stage: after push(std::move(p)) the sending thread no longer has it.
+    auto load = [&](std::size_t i) {
+        FramePacket p;
+        p.index = i;
+        p.t_start = std::chrono::steady_clock::now();
+        rtvm::ScopedTimer timer(p.ms_load);
+        p.gray = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_GRAYSCALE);
+        p.depth = cv::imread(dir + "/" + frames[i].depth_path, cv::IMREAD_UNCHANGED);
+        if (need_color) {
+            p.color = cv::imread(dir + "/" + frames[i].rgb_path, cv::IMREAD_COLOR);
         }
+        return p;
+    };
+
+    auto segment = [&](FramePacket& p) {
+        if (!segmenter) return;   // no --mask: the packet passes through unchanged
+        rtvm::ScopedTimer timer(p.ms_segment);
+        p.person = segmenter->segment(p.color);           // 255 = person
+        cv::dilate(p.person, p.person, kernel);           // cover the edges too
+        p.static_mask = 255 - p.person;                   // 255 = static background
+        p.masked = 1.0 - static_cast<double>(cv::countNonZero(p.static_mask)) /
+                             static_cast<double>(p.static_mask.total());
+    };
+
+    const auto run_start = std::chrono::steady_clock::now();
+    auto track = [&](FramePacket&& p, rtvm::PipelineFill fill) {
+        const std::size_t i = p.index;
+        double ms_track = 0.0, ms_viz = 0.0;
         rtvm::Pose pose;
         {
             rtvm::ScopedTimer timer(ms_track);
-            pose = vo.track(gray, depth, static_mask);
+            pose = vo.track(p.gray, p.depth, p.static_mask);
         }
 
         const auto& s = vo.lastStats();
@@ -255,15 +318,15 @@ int main(int argc, char** argv) {
         if (live_view) {
             rtvm::ScopedTimer timer(ms_viz);
             // Processing time shown in the viewer: masking + tracking (not loading or the viewer).
-            live_view->addFrame(static_cast<int>(i) + start_frame, frames[i], color, person, pose,
-                                vo, ms_segment + ms_track);
+            live_view->addFrame(static_cast<int>(i) + start_frame, frames[i], p.color, p.person,
+                                pose, vo, p.ms_segment + ms_track);
         }
 #endif
-        const double ms_total = std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - frame_start).count();
+        const auto now = std::chrono::steady_clock::now();
+        const double ms_total = std::chrono::duration<double, std::milli>(now - p.t_start).count();
+        const double ms_done = std::chrono::duration<double, std::milli>(now - run_start).count();
 
-        double timestamp = frames[i].timestamp;
-        csv << timestamp        << ','
+        csv << frames[i].timestamp << ','
             << s.matches        << ','
             << s.inliers        << ','
             << s.success        << ','
@@ -273,10 +336,10 @@ int main(int argc, char** argv) {
             << s.loop_inliers   << ','
             << s.loop_accepted  << ','
             << s.rejected       << ','
-            << masked           << ','
+            << p.masked         << ','
             << s.loop_inconsistent << ','
-            << ms_load          << ','
-            << ms_segment       << ','
+            << p.ms_load        << ','
+            << p.ms_segment     << ','
             << ms_track         << ','
             << s.ms_orb         << ','
             << s.ms_match       << ','
@@ -286,10 +349,37 @@ int main(int argc, char** argv) {
             << s.ms_loop_verify << ','
             << s.ms_ba          << ','
             << ms_viz           << ','
-            << ms_total         << '\n';
+            << ms_total         << ','
+            << ms_done          << ','
+            << fill.q1          << ','
+            << fill.q2          << '\n';
 
         if (i % 100 == 0) {
             std::cout << "Frame " << i << " / " << frames.size() << '\n';
+        }
+        return true;   // keep going (false would stop the pipeline early)
+    };
+
+    auto start = run_start;
+    if (pipeline) {
+        // Queue capacity: reading files, the loader is never slowed down by a camera, so the
+        // queue before the slowest stage is always full, and every frame waits behind
+        // queue_size others: latency ~ (frames in flight) / throughput. Smaller queues give
+        // lower latency at the same throughput, as long as no stage varies much in speed.
+        std::size_t next = 0;
+        rtvm::runPipeline<FramePacket>(
+            static_cast<std::size_t>(queue_size),
+            [&]() -> std::optional<FramePacket> {   // loader thread
+                if (next == frames.size()) return std::nullopt;
+                return load(next++);
+            },
+            segment,                                 // segmenter thread
+            track);                                  // this thread
+    } else {
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            FramePacket p = load(i);
+            segment(p);
+            track(std::move(p), rtvm::PipelineFill{});
         }
     }
     auto end = std::chrono::steady_clock::now();
@@ -358,7 +448,8 @@ int main(int argc, char** argv) {
                                   : "Max difference graph vs. tracked: ")
               << max_diff << " m\n"
               << "Failed frames: " << vo.failures() << '\n'
-              << "Average time per frame: " << ms / frames.size() << " ms\n";
+              << "Average time per frame: " << ms / frames.size() << " ms ("
+              << 1000.0 * frames.size() / ms << " FPS)\n";
 #ifdef RTVM_WITH_RERUN
     if (live_view) {
         std::cout << "  of which visualization: " << 1000.0 * live_view->seconds() / frames.size()

@@ -21,6 +21,7 @@ add_executable(rtvm_tests
     test_planning.cpp
     test_timing.cpp
     test_bounded_queue.cpp
+    test_pipeline.cpp
 )
 
 # std::thread needs the system thread library (pthreads) on Linux; on macOS this adds nothing.
