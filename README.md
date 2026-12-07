@@ -34,9 +34,22 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 | With masking, simulated 30 FPS camera (fr3) | 23 FPS tracked, 20% of frames dropped, 86 ms latency |
 | Tested | 181 unit tests; CI on Linux, macOS and Windows, plus ThreadSanitizer; a Docker image that runs the tracking table |
 
+## How it works
+
+- **Tracking:** ORB features (outside the person mask) matched to the current keyframe; PnP + RANSAC on depth-backprojected points gives the pose in metric scale. A new keyframe after 5 cm, 5° or too few inliers; a sanity check rejects impossible jumps.
+- **Local bundle adjustment:** the newest 10 keyframes and their map points (Ceres, Huber loss, reprojection and depth residuals), optionally solved on a background thread on a copy of the window.
+- **Loop closure:** an ORB vocabulary trained with DBoW2 (own tool, binary format), bag-of-words place recognition, PnP verification, a consistency check against odometry, and an SE(3) pose graph.
+- **Person masking:** DeepLabV3-MobileNetV3 exported to ONNX (max difference to PyTorch 1.6e-5) and run from C++ with ONNX Runtime. No keypoints inside the dilated person mask; the same model labels the furniture in the room map.
+- **Occupancy map:** floor plane by sequential RANSAC, a log-odds grid with ray casting, furniture labels from per-frame votes, heights, Manhattan walls, A\* paths with the robot's radius, and a cell-by-cell comparison of two maps (IoU).
+- **Real-time threads:** loading, segmentation and tracking as a pipeline over bounded queues; bundle adjustment on a background thread (snapshot, solve, apply); a simulated camera that drops the oldest frame when it can't keep up.
+- **Visualization:** live or recorded in Rerun: camera image with keypoint roles and mask, trajectory against ground truth, keyframes, map points, loop edges, plots, and the loop-closure correction animated.
+- **Evaluation and testing:** ATE/RPE with evo, several runs wherever a single one can mislead, a [failure analysis](docs/failure-analysis.md); GoogleTest with synthetic scenes of known answer, ASan/UBSan, ThreadSanitizer, CI on three systems, Docker.
+
+Architecture, threads and ownership, and each design decision with the measurement behind it: [docs/design.md](docs/design.md).
+
 ## Quick start
 
-You need the code, one TUM RGB-D sequence, and an ORB vocabulary (trained from the data in seconds). Then either Docker or a native build.
+You need the code, one TUM RGB-D sequence, and an ORB vocabulary (trained from the data: 7 s from one sequence, 15 s from three). Then either Docker or a native build.
 
 **1. Code and data.** fr1/xyz is the smallest sequence (450 MB); fr2/desk (1.9 GB) is the one with the big loop.
 
@@ -111,19 +124,6 @@ Builds the top-down occupancy map from the depth images and the camera poses (by
 
 This writes the map images (`output/map*.png`: grid, labels, walls, an A\* path between two floor points given in meters) and a colored point cloud; with the Rerun build, `--rrd <file>` also records the map in 3D. The commands behind every table and image are in [docs/reproduce.md](docs/reproduce.md).
 
-## How it works
-
-- **Tracking:** ORB features (outside the person mask) matched to the current keyframe; PnP + RANSAC on depth-backprojected points gives the pose in metric scale. A new keyframe after 5 cm, 5° or too few inliers; a sanity check rejects impossible jumps.
-- **Local bundle adjustment:** the newest 10 keyframes and their map points (Ceres, Huber loss, reprojection and depth residuals), optionally solved on a background thread on a copy of the window.
-- **Loop closure:** an ORB vocabulary trained with DBoW2 (own tool, binary format), bag-of-words place recognition, PnP verification, a consistency check against odometry, and an SE(3) pose graph.
-- **Person masking:** DeepLabV3-MobileNetV3 exported to ONNX (max difference to PyTorch 1.6e-5) and run from C++ with ONNX Runtime. No keypoints inside the dilated person mask; the same model labels the furniture in the room map.
-- **Occupancy map:** floor plane by sequential RANSAC, a log-odds grid with ray casting, furniture labels from per-frame votes, heights, Manhattan walls, A\* paths with the robot's radius, and a cell-by-cell comparison of two maps (IoU).
-- **Real-time threads:** loading, segmentation and tracking as a pipeline over bounded queues; bundle adjustment on a background thread (snapshot, solve, apply); a simulated camera that drops the oldest frame when it can't keep up.
-- **Visualization:** live or recorded in Rerun: camera image with keypoint roles and mask, trajectory against ground truth, keyframes, map points, loop edges, plots, and the loop-closure correction animated.
-- **Evaluation and testing:** ATE/RPE with evo, several runs wherever a single one can mislead, a [failure analysis](docs/failure-analysis.md); GoogleTest with synthetic scenes of known answer, ASan/UBSan, ThreadSanitizer, CI on three systems, Docker.
-
-Architecture, threads and ownership, and each design decision with the measurement behind it: [docs/design.md](docs/design.md).
-
 ## Results
 
 All on [TUM RGB-D](https://cvg.cit.tum.de/data/datasets/rgbd-dataset), release build on an Apple M4 Pro. ATE is the RMSE of the absolute trajectory error after a best-fit alignment ([evo](https://github.com/MichaelGrupp/evo) `--align`), in cm.
@@ -186,7 +186,7 @@ The floor is found by sequential RANSAC (the lowest large horizontal plane, so a
 | Room length | 5.43 m reference, 5.34 m SLAM |
 | Desk height | 0.78 m reference, 0.78 m SLAM |
 
-The errors are mostly one-cell shifts: the SLAM map is rotated by about 2°.
+The errors are mostly shifts of 1–2 cells, much of it from a rotation of the whole SLAM map by about 2° (about 9 cm at 2.5 m from the center).
 
 ### Visualization
 
@@ -273,3 +273,5 @@ C++17 · std::thread · CMake + presets · vcpkg · Eigen · OpenCV · Ceres · 
 ## License
 
 MIT
+
+Made by Adi Aharoni · [LinkedIn](https://www.linkedin.com/in/adi-aharoni-4b8550309) · [GitHub](https://github.com/Adiaharoni55)
