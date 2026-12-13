@@ -907,9 +907,12 @@ int main(int argc, char** argv) {
 
     const std::string dir = positional[0];
     const rtvm::PinholeCamera camera = rtvm::loadCameraFromYaml(positional[1]);
-    const auto frames = rtvm::associateTum(rtvm::readTumFileList(dir + "/rgb.txt"),
-                                           rtvm::readTumFileList(dir + "/depth.txt"),
-                                           rtvm::readTumGroundTruth(dir + "/groundtruth.txt"));
+    // With --poses, groundtruth.txt is not read at all: the cloud comes from the RGB-D images
+    // and the given poses only (e.g. SLAM's trajectory.txt, in SLAM's own frame).
+    const auto frames = rtvm::associateTum(
+        rtvm::readTumFileList(dir + "/rgb.txt"), rtvm::readTumFileList(dir + "/depth.txt"),
+        poses_path.empty() ? rtvm::readTumGroundTruth(dir + "/groundtruth.txt")
+                           : std::vector<rtvm::TimedPose>{});
 
     // Poses from a trajectory file (same format as groundtruth.txt), if given.
     std::vector<rtvm::TimedPose> trajectory;
