@@ -17,11 +17,12 @@ the loop-closure correction is animated.
 
 A handheld camera circles a desk (TUM fr2/desk, 2,965 frames).
 
-- **3D scene:** the estimated camera path (blue) against motion-capture ground truth (gray),
+- **3D scene:** shown in SLAM's own frame (the first camera, turned Z up). The estimated
+  camera path (blue) against motion-capture ground truth (gray, moved into SLAM's frame at the
+  first frame, for comparison only),
   keyframes (orange arrows), and the sparse map points they triangulated. The dense desk
-  behind them is built from the depth images and SLAM's final poses (after loop closure),
-  placed where the viewer draws the path; before the snap, the drifting path pulls away
-  from it.
+  behind them is built from the depth images and SLAM's final poses (after loop closure);
+  before the snap, the drifting path pulls away from it.
 - **Camera:** ORB features, green = agree with the estimated pose, red = rejected match,
   gray = unmatched.
 - **Plots:** inliers per frame, position error, processing time per frame.

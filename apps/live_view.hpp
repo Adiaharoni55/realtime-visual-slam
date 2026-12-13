@@ -20,8 +20,10 @@ namespace rtvm {
 
 // What run_vo shows in the viewer, frame by frame: decides what to show, the Visualizer logs it.
 //
-// World frame: the ground-truth frame (Z up). VO is anchored at the first frame that has a true
-// pose (frames before it aren't shown). Without any ground truth: VO's frame, turned Z up.
+// World frame: SLAM's own frame (the first camera), turned Z up. Everything that shows the
+// system (path, keyframes, map, backdrop cloud) comes from SLAM alone. Ground truth is only the
+// comparison: its path (and the error plot) is moved into this frame by one rigid transform,
+// so its pose at the first frame that has one lands on SLAM's pose there.
 //
 // Loop closures: at each accepted loop, a COPY of the pose graph is optimized and the corrected
 // keyframes, map and path are shown ("the snap"). Tracking keeps the real graph unchanged, so
@@ -30,7 +32,8 @@ namespace rtvm {
 class LiveView {
 public:
     // rrd_path empty: open the viewer; otherwise save to that file. cloud_path (optional): a
-    // PLY in the world frame, shown as a backdrop. settings: how much to log (VizSettings).
+    // PLY in SLAM's frame (e.g. rtvm_export_cloud --poses <this run's trajectory.txt>), shown
+    // as a backdrop. settings: how much to log (VizSettings).
     LiveView(const PinholeCamera& camera, const std::string& rrd_path,
              const std::vector<Frame>& frames, const std::string& cloud_path,
              const VizSettings& settings = VizSettings::full());
@@ -49,10 +52,10 @@ public:
 private:
     // Show a correction: optimized vs reference are the same graph before/after optimizing.
     // A large correction is animated over extra "playback" ticks. pose: the current frame's
-    // VO pose; truth: its true pose (for the error plot), if known. always_map: re-log the
+    // VO pose; truth: its true position in the world (for the error plot), if known. always_map: re-log the
     // map even for a small correction (the final one).
     void snap(const VisualOdometry& vo, const PoseGraph& optimized, const PoseGraph& reference,
-              const Pose& pose, const std::optional<Pose>& truth, bool always_map);
+              const Pose& pose, const std::optional<Eigen::Vector3d>& truth, bool always_map);
 
     // Keyframes and loop lines (and the map points, if with_map), with the current corrections.
     // graph: the keyframe poses the corrections apply to: vo.graph() during the run, the graph
@@ -65,9 +68,13 @@ private:
     VizSettings settings_;
     Visualizer viz_;
     std::size_t shown_ = 0;                    // frames shown so far (for the every-N rules)
-    Pose T_world_vo_ = Pose::Identity();       // VO's frame (first camera) -> world
-    bool anchored_ = false;                    // T_world_vo_ known yet?
-    std::size_t first_shown_ = 0;              // VO frame number of the first shown frame
+    // World position of a frame's true pose (for the error plot), if it has one and the
+    // ground truth is placed yet.
+    std::optional<Eigen::Vector3d> worldTruth(const std::optional<Pose>& truth) const;
+
+    Pose T_world_vo_ = Pose::Identity();       // VO's frame (first camera) -> world (Z up)
+    std::vector<Eigen::Vector3d> truth_;       // true positions, ground-truth frame
+    std::optional<Pose> T_world_gt_;           // ground-truth frame -> world, once placed
     std::size_t tracked_ = 0;                  // frames tracked so far
     std::vector<Eigen::Vector3d> raw_path_;    // uncorrected positions (world), shown frames
     std::vector<Eigen::Vector3d> shown_path_;  // corrected positions (world), shown frames

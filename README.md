@@ -15,7 +15,7 @@ https://github.com/user-attachments/assets/34d6c002-582b-4097-b41e-c2e86d133bc8
 **Open the recordings in your browser** (Rerun web viewer, nothing to install):
 
 - [fr2/desk: tracking and the loop-closure snap](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr2_desk.rrd) (43 MB)
-- [fr3/walking_xyz: people masked out, and where tracking fails](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr3_walking.rrd) (14 MB)
+- [fr3/walking_xyz: people masked out, and where tracking fails](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr3_walking.rrd) (16 MB)
 - [fr1/room: the occupancy map with labels, walls, heights and an A\* path](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr1_room_map.rrd) (9 MB)
 
 What to look at in each: [tour of the recordings](docs/tour.md).
@@ -44,7 +44,7 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 - **Person masking:** DeepLabV3-MobileNetV3 exported to ONNX (max difference to PyTorch 1.6e-5) and run from C++ with ONNX Runtime. No keypoints inside the dilated person mask; the same model labels the furniture in the room map.
 - **Occupancy map:** floor plane by sequential RANSAC, a log-odds grid with ray casting, furniture labels from per-frame votes, heights, Manhattan walls, A\* paths with the robot's radius, and a cell-by-cell comparison of two maps (IoU).
 - **Real-time threads:** loading, segmentation and tracking as a pipeline over bounded queues; bundle adjustment on a background thread (snapshot, solve, apply); a simulated camera that drops the oldest frame when it can't keep up.
-- **Visualization:** live or recorded in Rerun: camera image with keypoint roles and mask, trajectory against ground truth, keyframes, map points, loop edges, plots, and the loop-closure correction animated.
+- **Visualization:** live or recorded in Rerun, built from SLAM's own output in its own frame (ground truth is only the gray comparison path): camera image with keypoint roles and mask, trajectory against ground truth, keyframes, map points, loop edges, plots, and the loop-closure correction animated.
 - **Evaluation and testing:** ATE/RPE with evo, several runs wherever a single one can mislead, a [failure analysis](docs/failure-analysis.md); GoogleTest with synthetic scenes of known answer, ASan/UBSan, ThreadSanitizer, CI on three systems, Docker.
 
 Architecture, threads and ownership, and each design decision with the measurement behind it: [docs/design.md](docs/design.md).

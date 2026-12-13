@@ -62,27 +62,28 @@ LiveView::LiveView(const PinholeCamera& camera, const std::string& rrd_path,
                    const std::vector<Frame>& frames, const std::string& cloud_path,
                    const VizSettings& settings)
     : settings_(settings), viz_(camera, rrd_path, settings) {
-    std::vector<Eigen::Vector3d> truth;
+    Eigen::Matrix3d R;   // columns: where the camera's x, y, z axes point in the world
+    R << 1, 0,  0,
+         0, 0,  1,
+         0, -1, 0;
+    T_world_vo_.linear() = R;
     for (const Frame& f : frames) {
-        if (f.ground_truth) truth.push_back(f.ground_truth->translation());
-    }
-    if (!truth.empty()) {
-        viz_.logGroundTruth(truth);
-    } else {
-        Eigen::Matrix3d R;   // columns: where the camera's x, y, z axes point in the world
-        R << 1, 0,  0,
-             0, 0,  1,
-             0, -1, 0;
-        T_world_vo_.linear() = R;
-        anchored_ = true;
+        if (f.ground_truth) truth_.push_back(f.ground_truth->translation());
     }
     if (!cloud_path.empty()) {
-        const ColoredCloud cloud = readPly(cloud_path);
+        ColoredCloud cloud = readPly(cloud_path);
+        const Eigen::Isometry3f to_world = T_world_vo_.cast<float>();
+        for (Eigen::Vector3f& p : cloud.points) p = to_world * p;
         viz_.logCloud(cloud.points, cloud.colors);
         std::cout << "Cloud: " << cloud.points.size() << " points from " << cloud_path << '\n';
     }
     raw_path_.reserve(frames.size());
     shown_path_.reserve(frames.size());
+}
+
+std::optional<Eigen::Vector3d> LiveView::worldTruth(const std::optional<Pose>& truth) const {
+    if (!truth || !T_world_gt_) return std::nullopt;
+    return *T_world_gt_ * truth->translation();
 }
 
 Pose LiveView::shownKeyframe(const PoseGraph& graph, int k) const {
@@ -96,7 +97,7 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
     const TrackStats& s = vo.lastStats();
     ++tracked_;
 
-    // Bookkeeping even before anchoring: every keyframe needs a correction, every new map
+    // Bookkeeping: every keyframe needs a correction, every new map
     // point its color (new points are created by the newest keyframe: this frame).
     while (static_cast<int>(correction_.size()) < vo.keyframes()) {
         correction_.push_back(live_correction_);
@@ -108,12 +109,13 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
         }
     }
 
-    if (!anchored_) {
-        if (!frame.ground_truth) return;
-        // This frame's VO pose lands exactly on its true pose: world <- camera <- VO frame.
-        T_world_vo_ = *frame.ground_truth * pose.inverse();
-        anchored_ = true;
-        first_shown_ = tracked_ - 1;
+    if (!T_world_gt_ && frame.ground_truth && !truth_.empty()) {
+        // The comparison only: the true path is moved so this frame's true pose lands on its
+        // shown SLAM pose (world <- camera <- ground-truth frame).
+        T_world_gt_ = T_world_vo_ * live_correction_ * pose * frame.ground_truth->inverse();
+        std::vector<Eigen::Vector3d> truth(truth_.size());
+        for (std::size_t i = 0; i < truth_.size(); ++i) truth[i] = *T_world_gt_ * truth_[i];
+        viz_.logGroundTruth(truth);
     }
 
     viz_.setFrame(index, frame.timestamp);
@@ -127,10 +129,10 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
 
     raw_path_.push_back((T_world_vo_ * pose).translation());
     // Position error (cm) of this frame shown with a given correction; -1 without ground truth.
+    const std::optional<Eigen::Vector3d> truth = worldTruth(frame.ground_truth);
     const auto error_cm = [&](const Pose& correction) {
-        if (!frame.ground_truth) return -1.0;
-        return 100.0 * ((T_world_vo_ * correction * pose).translation() -
-                        frame.ground_truth->translation()).norm();
+        if (!truth) return -1.0;
+        return 100.0 * ((T_world_vo_ * correction * pose).translation() - *truth).norm();
     };
     if (s.loop_accepted) {
         const double error_before = error_cm(live_correction_);
@@ -139,8 +141,8 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
         PoseGraph optimized = vo.graph();
         optimized.refreshChainEdges();
         optimized.optimize();
-        snap(vo, optimized, vo.graph(), pose, frame.ground_truth, false);   // incl. this frame
-        if (frame.ground_truth) {
+        snap(vo, optimized, vo.graph(), pose, truth, false);   // incl. this frame
+        if (truth) {
             viz_.logEvent("Snap: this frame's error " +
                           std::to_string(static_cast<int>(std::lround(error_before))) + " -> " +
                           std::to_string(static_cast<int>(std::lround(error_cm(live_correction_)))) +
@@ -164,10 +166,7 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
 
     viz_.logScalar("inliers", s.inliers);
     viz_.logScalar("frame_ms", frame_ms);
-    if (frame.ground_truth) {
-        const double error_m = (T_wc.translation() - frame.ground_truth->translation()).norm();
-        viz_.logScalar("position_error_cm", 100.0 * error_m);
-    }
+    if (truth) viz_.logScalar("position_error_cm", 100.0 * (T_wc.translation() - *truth).norm());
 
     using Level = Visualizer::Level;
     if (!s.success) {
@@ -197,7 +196,7 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
 
 void LiveView::snap(const VisualOdometry& vo, const PoseGraph& optimized,
                     const PoseGraph& reference, const Pose& pose,
-                    const std::optional<Pose>& truth, bool always_map) {
+                    const std::optional<Eigen::Vector3d>& truth, bool always_map) {
     // Per keyframe: the change optimizing made (VO frame), applied to the reference pose.
     // moved: how far keyframes jump in the view (from where they were shown until now).
     const std::vector<Pose> old_correction = correction_;
@@ -216,7 +215,7 @@ void LiveView::snap(const VisualOdometry& vo, const PoseGraph& optimized,
     const std::vector<Pose> corrected = vo.trajectory(optimized);
     std::vector<Eigen::Vector3d> old_path = shown_path_;
     std::vector<Eigen::Vector3d> new_path;
-    for (std::size_t f = first_shown_; f < corrected.size(); ++f) {
+    for (std::size_t f = 0; f < corrected.size(); ++f) {
         new_path.push_back((T_world_vo_ * corrected[f]).translation());
     }
     while (old_path.size() < new_path.size()) {
@@ -245,8 +244,7 @@ void LiveView::snap(const VisualOdometry& vo, const PoseGraph& optimized,
         const Pose T_wc = T_world_vo_ * interpolate(old_live, new_live, t) * pose;
         viz_.logCameraPose(T_wc);
         if (truth) {
-            viz_.logScalar("position_error_cm",
-                           100.0 * (T_wc.translation() - truth->translation()).norm());
+            viz_.logScalar("position_error_cm", 100.0 * (T_wc.translation() - *truth).norm());
         }
     }
     correction_ = new_correction;
@@ -283,14 +281,14 @@ void LiveView::logBackEnd(const VisualOdometry& vo, const PoseGraph& graph, bool
 }
 
 void LiveView::showFinalCorrection(const VisualOdometry& vo, const PoseGraph& before) {
-    if (!anchored_) return;
+    if (tracked_ == 0) return;
     ScopedTimer timer(seconds_);
     // One tick after the last frame: scrub between the two to see before and after.
     viz_.setFrame(last_index_ + 1, last_timestamp_ + 1.0 / 30.0);
     viz_.setStep(step_++);
     // Corrections relative to the graph before the final optimization; they replace the
     // earlier previews.
-    snap(vo, vo.graph(), before, last_pose_, last_truth_, true);
+    snap(vo, vo.graph(), before, last_pose_, worldTruth(last_truth_), true);
 }
 
 }  // namespace rtvm

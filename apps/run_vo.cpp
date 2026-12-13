@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
     bool viz_light = false;   // --viz-light: log less (smaller images, fewer map updates), for
                               // recordings to publish
     std::string rrd_path;     // --rrd: save the run as a Rerun recording instead
-    std::string cloud_path;   // --cloud: with --viz/--rrd, show this PLY (world frame) as backdrop
+    std::string cloud_path;   // --cloud: with --viz/--rrd, show this PLY (SLAM's frame) as backdrop
     // Threads inside the libraries (each task gets faster, but they still run one after another):
     int ceres_threads = 4;    // --ceres-threads: local BA and the pose graph (4: BA p95 111 -> 63 ms)
     int ort_threads = 0;      // --ort-threads: segmentation, 0 = ONNX Runtime's default
