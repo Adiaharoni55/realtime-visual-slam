@@ -23,10 +23,10 @@ OUT=output/reproduce
 ORDER="fr1_xyz fr1_desk fr2_desk fr1_room fr3_walking"
 lookup() {   # lookup <sequence>: sets DIR, CAM, EXPECTED; fails for an unknown name
     case $1 in
-        fr1_xyz)     DIR=rgbd_dataset_freiburg1_xyz;  CAM=tum_fr1; EXPECTED="5.0 3.9 1.3 1.4" ;;
-        fr1_desk)    DIR=rgbd_dataset_freiburg1_desk; CAM=tum_fr1; EXPECTED="6.5 5.3 4.1 3.6" ;;
-        fr2_desk)    DIR=rgbd_dataset_freiburg2_desk; CAM=tum_fr2; EXPECTED="13.3 9.5 4.6 6.1" ;;
-        fr1_room)    DIR=rgbd_dataset_freiburg1_room; CAM=tum_fr1; EXPECTED="30.3 28.9 9.8 9.3" ;;
+        fr1_xyz)     DIR=rgbd_dataset_freiburg1_xyz;  CAM=tum_fr1; EXPECTED="5.0 1.6 1.3 1.4" ;;
+        fr1_desk)    DIR=rgbd_dataset_freiburg1_desk; CAM=tum_fr1; EXPECTED="6.5 3.7 4.1 3.0" ;;
+        fr2_desk)    DIR=rgbd_dataset_freiburg2_desk; CAM=tum_fr2; EXPECTED="13.3 8.6 4.6 5.8" ;;
+        fr1_room)    DIR=rgbd_dataset_freiburg1_room; CAM=tum_fr1; EXPECTED="30.3 21.8 9.8 6.9" ;;
         # The dynamic-scenes table: mean of 5 runs (starting at frames 0-4); this run starts at frame 0.
         fr3_walking) DIR=rgbd_dataset_freiburg3_walking_xyz; CAM=tum_fr3; EXPECTED="18.37 20.55 12.15 13.47" ;;
         *) return 1 ;;

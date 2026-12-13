@@ -27,17 +27,19 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 | What | Result |
 | --- | --- |
 | Loop closure (fr2/desk, held out from the vocabulary) | ATE 13.3 → 4.6 cm (2.9×) |
-| BA + loop closure (fr1/room) | ATE 30.3 → 9.3 cm (3.3×) |
+| BA + loop closure (fr1/room) | ATE 30.3 → 6.9 cm (4.4×) |
+| Map-point reuse (fr1/room, BA + loop closure) | ATE 9.3 → 6.9 cm, rotation 4.8° → 2.6° |
 | Person masking (fr3/walking_xyz) | 2× the correct loops (12 → 23, none wrong); ATE not reliably better |
-| Room map vs. motion-capture map (fr1/room) | Occupied cells IoU 0.91 within 5 cm; walls 10.6 cm / 1.2° |
-| Real time (fr2/desk, BA + loop closure) | 50 → 120 FPS, worst pause 128 → 15 ms, same ATE |
-| With masking, simulated 30 FPS camera (fr3) | 23 FPS tracked, 20% of frames dropped, 86 ms latency |
-| Tested | 181 unit tests; CI on Linux, macOS and Windows, plus ThreadSanitizer; a Docker image that runs the tracking table |
+| Room map vs. motion-capture map (fr1/room) | Occupied cells IoU 0.96 within 5 cm (0.91 before map-point reuse) |
+| Real time (fr2/desk, BA + loop closure) | 37 → 118 FPS, worst pause 218 → 30 ms, 0 frames over 33 ms |
+| With masking, simulated 30 FPS camera (fr3) | 23 FPS tracked, 21% of frames dropped, 87 ms latency |
+| Tested | 187 unit tests; CI on Linux, macOS and Windows, plus ThreadSanitizer; a Docker image that runs the tracking table |
 
 ## How it works
 
 - **Tracking:** ORB features (outside the person mask) matched to the current keyframe; PnP + RANSAC on depth-backprojected points gives the pose in metric scale. A new keyframe after 5 cm, 5° or too few inliers; a sanity check rejects impossible jumps.
 - **Local bundle adjustment:** the newest 10 keyframes and their map points (Ceres, Huber loss, reprojection and depth residuals), optionally solved on a background thread on a copy of the window.
+- **Map-point reuse:** each new keyframe re-finds the points of its local map (covisible and recent keyframes) by projection and descriptor matching, so a point is observed by more keyframes instead of being created again; observations BA can't fit are dropped.
 - **Loop closure:** an ORB vocabulary trained with DBoW2 (own tool, binary format), bag-of-words place recognition, PnP verification, a consistency check against odometry, and an SE(3) pose graph.
 - **Person masking:** DeepLabV3-MobileNetV3 exported to ONNX (max difference to PyTorch 1.6e-5) and run from C++ with ONNX Runtime. No keypoints inside the dilated person mask; the same model labels the furniture in the room map.
 - **Occupancy map:** floor plane by sequential RANSAC, a log-odds grid with ray casting, furniture labels from per-frame votes, heights, Manhattan walls, A\* paths with the robot's radius, and a cell-by-cell comparison of two maps (IoU).
@@ -104,6 +106,7 @@ The camera file matches the sequence: `configs/tum_fr1.yaml`, `tum_fr2.yaml` or 
 | `--mask <model.onnx>` | Ignore keypoints on people (segmentation model) |
 | `--pipeline` | Loading, segmentation and tracking on their own threads |
 | `--backend async` | Bundle adjustment on a background thread (with `--ba`) |
+| `--no-map-reuse` | Don't re-find local-map points at new keyframes (the v1.0 behavior) |
 | `--realtime` | Feed frames at their recorded timestamps, like a 30 FPS camera; drop the oldest when behind |
 | `--viz`, `--rrd <file>` | Show live in Rerun, or save a recording (build with `-DRTVM_WITH_RERUN=ON`; viewer: `pip install rerun-sdk==0.44.0`) |
 | `--start <n>`, `--max-frames <n>` | Skip the first frames; stop after n frames |
@@ -132,17 +135,30 @@ All on [TUM RGB-D](https://cvg.cit.tum.de/data/datasets/rgbd-dataset), release b
 
 | Sequence | Odometry | + local BA | + loop closure | + BA + loop closure |
 | --- | --- | --- | --- | --- |
-| fr1/xyz* | 5.0 | 3.9 | **1.3** | 1.4 |
-| fr1/desk* | 6.5 | 5.3 | 4.1 | **3.6** |
-| fr2/desk | 13.3 | 9.5 | **4.6** | 6.1 |
-| fr1/room* | 30.3 | 28.9 | 9.8 | **9.3** |
+| fr1/xyz* | 5.0 | 1.6 | **1.3** | 1.4 |
+| fr1/desk* | 6.5 | 3.7 | 4.1 | **3.0** |
+| fr2/desk | 13.3 | 8.6 | **4.6** | 5.8 |
+| fr1/room* | 30.3 | 21.8 | 9.8 | **6.9** |
 
 \* in the ORB vocabulary's training set; fr2/desk is held out.
 
-Loop closure alone cuts the error by 2.9× on fr2/desk and 3.1× on fr1/room (3.3× there with BA). PnP verification rejected all 12 false loop candidates on fr1/room. On a scene with repeating texture (fr3/structure_texture_far), one false loop still passed with 51 inliers and pushed ATE to 41.7 cm; a consistency check against odometry now rejects it, without rejecting any loop on the four sequences above. BA and loop closure don't simply add up: combined, they're worse than loop closure alone on fr2/desk, most likely because the pose graph weights all edges equally.
+Loop closure alone cuts the error by 2.9× on fr2/desk and 3.1× on fr1/room (4.4× there with BA). PnP verification rejected all 12 false loop candidates on fr1/room. On a scene with repeating texture (fr3/structure_texture_far), one false loop still passed with 51 inliers and pushed ATE to 41.7 cm; a consistency check against odometry now rejects it, without rejecting any loop on the four sequences above. BA and loop closure don't simply add up: combined, they're worse than loop closure alone on fr2/desk, most likely because the pose graph weights all edges equally.
 
 ![Accepted loop candidates on the true path of fr2/desk](docs/images/fr2_desk_loop_pairs.png)
 ![fr2/desk with loop closure: the loop closes](docs/images/fr2_desk_map_loop.png)
+
+### Map-point reuse
+
+Before v1.1, each keyframe matched only its predecessor, so a point seen again later was created again: points had 1.3 observations on average, and only 5–10% were seen by 3 or more keyframes, which gives bundle adjustment little to work with. Now each new keyframe re-finds the points of its local map, and points are seen by 1.8–2.5 keyframes (20–26% by 3 or more). BA + loop closure, mean ± std over 5 runs (starting at frames 0–4):
+
+| Sequence | ATE before | ATE after | Rotation before | Rotation after |
+| --- | --- | --- | --- | --- |
+| fr1/xyz | 1.38 ± 0.01 cm | 1.40 ± 0.02 cm | 1.73° | 1.86° |
+| fr1/desk | 3.63 ± 0.01 cm | 2.97 ± 0.02 cm | 3.91° | 3.15° |
+| fr2/desk | 6.13 ± 0.03 cm | 5.77 ± 0.03 cm | 1.98° | 1.90° |
+| fr1/room | 9.34 ± 0.22 cm | 6.90 ± 0.02 cm | 4.79° | 2.60° |
+
+With local BA alone, the gain is larger (fr1/room 28.9 → 21.7 cm, fr1/xyz 3.9 → 1.6 cm). The dense cloud of fr1/room built from SLAM poses moves closer to the one from motion-capture poses (median per-pixel distance 10.1 → 6.6 cm). The price is time: each BA window has more observations, so sequential processing takes 27–43 ms per frame instead of 20–26 ms. Two further stages were tried and dropped, refining every frame's pose on the local map (unstable between runs) and merging points after loop closure with a full BA (fr2/desk 6.1 → 7.5 cm): [map reuse](docs/map-reuse.md), [failure analysis, section 12](docs/failure-analysis.md#12-map-reuse-per-frame-refinement-and-fusion-after-loops-didnt-help).
 
 ### Dynamic scenes
 
@@ -160,9 +176,9 @@ TUM fr3 sequences with people walking or sitting, and a static scene as a contro
 | | loop closure + mask | 4.87 ± 0.02 | 4.54 ± 0.01 | 84 | 53 |
 | structure_texture_far (static) | odometry | 8.54 ± 0.51 | 2.79 ± 0.06 | – | 0 |
 | | odometry + mask | 5.41 ± 0.23 | 2.47 ± 0.06 | – | 0 |
-| | local BA | 4.55 ± 0.39 | 2.07 ± 0.04 | – | 0 |
+| | local BA | 1.13 ± 0.03 | 1.43 ± 0.01 | – | 0 |
 | | loop closure | 5.81 ± 0.18 | 4.42 ± 0.04 | 6 | 0 |
-| | BA + loop closure | 5.29 ± 0.06 | 4.14 ± 0.02 | 6 | 0 |
+| | BA + loop closure | 6.10 ± 0.05 | 3.93 ± 0.01 | 6 | 0 |
 
 Masking doubles the number of correct loops and slightly lowers RPE on walking_xyz, but it doesn't reliably improve ATE: most tracking failures happen while the camera faces the ceiling, which masking can't help. One configuration is bimodal (walking, loop closure + mask: 10.1 or 15.5 cm), which is why these are 5-run statistics. Segmentation takes 35–43 ms per image on the CPU.
 
@@ -178,15 +194,15 @@ The floor is found by sequential RANSAC (the lowest large horizontal plane, so a
 
 **SLAM map vs. reference map** (the same code run on the motion-capture poses, so this measures what SLAM's pose errors do to the map):
 
-| Measure | Result |
-| --- | --- |
-| Occupied cells, IoU | 0.61 exact, **0.91 within 5 cm** (one cell) |
-| Free cells, IoU | 0.66 |
-| Walls | 10.6 cm / 1.2° median offset (8 of 9 SLAM walls matched) |
-| Room length | 5.43 m reference, 5.34 m SLAM |
-| Desk height | 0.78 m reference, 0.78 m SLAM |
+| Measure | Without map-point reuse | With it (default) |
+| --- | --- | --- |
+| Occupied cells, IoU | 0.61 exact, 0.91 within 5 cm (one cell) | 0.69 exact, **0.96 within 5 cm** |
+| Free cells, IoU | 0.66 | 0.75 |
+| Max height, median difference | 8.6 cm | 5.7 cm |
+| Walls, median offset | 10.6 cm / 1.2° (8 of 9 matched) | 10.6 cm / 4.8° (5 of 6 matched) |
+| Room length | 5.43 m reference, 5.34 m SLAM | 5.44 m reference, 5.33 m SLAM |
 
-The errors are mostly shifts of 1–2 cells, much of it from a rotation of the whole SLAM map by about 2° (about 9 cm at 2.5 m from the center).
+The cell errors are mostly shifts of 1–2 cells. The walls are the least stable measure: they're fitted on 5 cm cells of a grid that covers both maps, so a different SLAM map shifts the reference map's cells too, and the reference itself gets 7 walls in one run and 5 in the other. The cell IoUs are the reliable comparison.
 
 ### Visualization
 
@@ -206,25 +222,25 @@ Median of 5 runs on AC power (ATE: mean ± std). fr2/desk with BA and loop closu
 
 | Config | Throughput | Latency mean / p95 | Pose gap p95 / worst | Frames > 33 ms | Frames dropped | ATE | Peak memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| fr2: sequential | 49.9 FPS | 20 / 55 ms | 55 / 128 ms | 350 of 2965 | – | 6.11 cm | 411 MB |
-| fr2: pipeline | 79.1 FPS | 62 / 98 ms | 48 / 112 ms | 301 of 2965 | – | 6.11 cm | 417 MB |
-| fr2: async BA | 63.1 FPS | 16 / 18 ms | 18 / 21 ms | 0 of 2965 | – | 6.11 cm | 417 MB |
-| fr2: pipeline + async BA | **120.3 FPS** | 34 / 47 ms | **11 / 15 ms** | **0 of 2965** | – | 6.12 cm | 428 MB |
-| fr3 + mask: sequential | 15.5 FPS | 64 / 69 ms | 69 / 91 ms | 827 of 827 | – | 15.85 cm | 590 MB |
-| fr3 + mask: simulated 30 FPS camera | 22.9 FPS | 86 / 106 ms | 53 / 82 ms | 650 of 661 | 20.1% | 9.83 ± 0.41 cm | 549 MB |
+| fr2: sequential | 36.6 FPS | 27 / 114 ms | 114 / 218 ms | 372 of 2965 | – | 5.76 cm | 411 MB |
+| fr2: pipeline | 50.2 FPS | 99 / 197 ms | 108 / 205 ms | 370 of 2965 | – | 5.76 cm | 446 MB |
+| fr2: async BA | 64.9 FPS | 15 / 19 ms | 19 / 33 ms | 0 of 2965 | – | 5.38 ± 0.14 cm | 455 MB |
+| fr2: pipeline + async BA | **118.2 FPS** | 42 / 49 ms | **12 / 30 ms** | **0 of 2965** | – | 4.80 ± 0.14 cm | 465 MB |
+| fr3 + mask: sequential | 15.3 FPS | 65 / 71 ms | 71 / 114 ms | 827 of 827 | – | 15.85 cm | 600 MB |
+| fr3 + mask: simulated 30 FPS camera | 22.5 FPS | 87 / 106 ms | 56 / 98 ms | 639 of 652 | 21.2% | 12.30 ± 2.53 cm | 558 MB |
 
-Each frame moves through the pipeline's threads and is never shared; bundle adjustment works on a copy of its window in the background, so the only locks are inside the queues. All threaded modes stay within 0.1 mm ATE of the single-threaded code. The pipeline raises throughput, but on its own it also raises latency (frames wait in full queues: Little's law); what removed the pauses was moving bundle adjustment off the tracking thread. With masking, segmentation can't keep up with 30 FPS: the simulated camera drops 20% of frames, with no accuracy loss observed (ATE stays within this sequence's known 10–16 cm spread). Details: [design](docs/design.md).
+Each frame moves through the pipeline's threads and is never shared; bundle adjustment works on a copy of its window in the background, so the only locks are inside the queues. Without map-point reuse, all threaded modes stay within 0.1 mm ATE of the single-threaded code. With it, async BA lands each result a few frames later, so the next keyframes re-find slightly different points, and ATE varies between runs (here 4.8–5.4 cm against 5.76 cm sequential). The pipeline raises throughput, but on its own it also raises latency (frames wait in full queues: Little's law); what removed the pauses was moving bundle adjustment off the tracking thread. With masking, segmentation can't keep up with 30 FPS: the simulated camera drops 21% of frames, with no accuracy loss observed (ATE stays within this sequence's known 9–16 cm spread). Details: [design](docs/design.md).
 
 ### Reproducibility
 
-The Docker image runs the tracking table's configurations on Linux with one command ([Quick start](#quick-start)), for arm64 and x86-64. Linux and macOS are each deterministic, but they don't give identical single runs: compiler rounding differences most likely flip a few RANSAC inlier decisions, and the trajectories drift apart. With loop closure, the difference is up to 0.7 cm (fr2/desk: 6.13 ± 0.03 cm on macOS, 5.80 ± 0.11 cm on Linux over 5 runs); odometry alone, which only accumulates error, differs more (fr1/room: 30.3 vs. 23.0 cm). The conclusions are the same on both. Full comparison: [failure analysis, section 11](docs/failure-analysis.md#11-linux-and-macos-give-different-single-runs).
+The Docker image runs the tracking table's configurations on Linux with one command ([Quick start](#quick-start)), for arm64 and x86-64. Linux and macOS are each deterministic, but they don't give identical single runs: compiler rounding differences most likely flip a few RANSAC inlier decisions, and the trajectories drift apart. With loop closure, the difference is up to 0.7 cm (fr2/desk: 6.13 ± 0.03 cm on macOS, 5.80 ± 0.11 cm on Linux over 5 runs); odometry alone, which only accumulates error, differs more (fr1/room: 30.3 vs. 23.0 cm). The conclusions are the same on both. Full comparison (measured with v1.0, before map-point reuse): [failure analysis, section 11](docs/failure-analysis.md#11-linux-and-macos-give-different-single-runs).
 
 ## Limitations
 
 - **Recorded data only:** evaluated on TUM RGB-D sequences, with the camera simulated at its recorded timestamps; no live camera.
-- **Masking isn't real-time on a CPU:** segmentation (~43 ms) can't keep up with 30 FPS, so 20% of frames are dropped.
+- **Masking isn't real-time on a CPU:** segmentation (~43 ms) can't keep up with 30 FPS, so 21% of frames are dropped.
 - **Masking doesn't reliably improve ATE,** though it doubles the correct loops; most failures on walking_xyz happen while the camera faces the ceiling.
-- **BA + loop closure** is worse than loop closure alone on fr2/desk, most likely because pose-graph edges are weighted equally, not by their uncertainty.
+- **BA + loop closure** is worse than loop closure alone on fr2/desk, and worse than BA alone on fr3/structure_texture_far, most likely because pose-graph edges are weighted equally, not by their uncertainty.
 - **Single runs differ between Linux and macOS:** by up to 0.7 cm with loop closure, more for odometry alone.
 - **The map is compared with a reference map, not ground truth:** the reference uses the motion-capture poses and the same mapping code.
 - **No desk class:** the segmentation model (Pascal VOC classes) has none, so desks are unlabeled obstacles.

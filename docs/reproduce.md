@@ -24,12 +24,21 @@ python scripts/noise_runs.py               # all configurations, ~30 min; writes
 python scripts/check_loops.py data/rgbd_dataset_freiburg3_walking_xyz   # last run's loops vs. ground truth
 ```
 
+## Map-point reuse
+
+```bash
+python scripts/map_reuse_runs.py base --timing   # --no-map-reuse: 4 sequences x {BA, BA + loops} x 5 starts
+python scripts/map_reuse_runs.py A --timing      # --map-reuse (the default)
+python scripts/map_reuse_runs.py --table         # mean ± std side by side (docs/map-reuse.md)
+```
+
 ## Occupancy map
 
 ```bash
 ./build/release/rtvm_run_vo data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml --ba --vocab models/orb_vocab.bin
 evo_traj tum output/trajectory.txt --ref data/rgbd_dataset_freiburg1_room/groundtruth.txt --align --save_as_tum
 mv trajectory.tum output/trajectory_aligned.tum   # SLAM poses in the ground-truth frame
+rm groundtruth.tum                                # evo also saves the reference
 # Map from motion-capture poses vs. SLAM poses: IoU, walls, labels, heights (output/map_*.png)
 ./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
     --segment models/deeplabv3_mobilenet.onnx --compare-poses output/trajectory_aligned.tum \
