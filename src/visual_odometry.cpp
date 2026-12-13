@@ -9,6 +9,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <opencv2/calib3d.hpp>
+
 #include "rtvm/motion.hpp"
 #include "rtvm/bundle_adjustment.hpp"
 #include "rtvm/timing.hpp"
@@ -80,6 +82,18 @@ void VisualOdometry::finish() {
         applyBaResult(*result);   // throws a back-end error: the destructor still joins
     }
     ba_thread_.join();
+}
+
+void VisualOdometry::optimize() {
+    finish();
+    // Map reuse C: the points must move with their keyframes, so keep the poses from before.
+    std::vector<Pose> before;
+    if (params_.reuse_map_points && params_.fuse_after_loops) {
+        for (int i = 0; i < graph_.numNodes(); ++i) before.push_back(graph_.pose(i));
+    }
+    graph_.refreshChainEdges();
+    graph_.optimize(params_.ceres_threads);
+    if (!before.empty()) fuseAndAdjustAll(before);
 }
 
 void VisualOdometry::enableLoopDetection(const std::string& vocabulary_path, LoopParams params) {
@@ -155,6 +169,7 @@ void VisualOdometry::setKeyframe(FrameFeatures&& features, const cv::Mat& depth,
         ScopedTimer timer(last_stats_.ms_keyframe);
         const int prev_id = keyframe_id_;   // the keyframe the associations come from
         keyframe_id_ = id;
+        if (params_.reuse_map_points) covisibility_.addKeyframe(id);
 
         // make kf and push
         Keyframe kf;
@@ -178,8 +193,20 @@ void VisualOdometry::setKeyframe(FrameFeatures&& features, const cv::Mat& depth,
             if (m == -1) continue;                         // the old keypoint has no map point
             if (new_kf.map_point[new_kp] != -1) continue;  // already linked (two old keypoints
                                                            // matched the same new one)
+            if (params_.reuse_map_points) {
+                addObservation(m, id, new_kp);             // same, plus covisibility
+                continue;
+            }
             map_points_[m].observations.emplace_back(id, new_kp);
             new_kf.map_point[new_kp] = m;
+        }
+
+        // Map reuse A: re-find the local map's points in this keyframe, so its still-free
+        // keypoints observe existing points instead of creating new ones. Only after a good
+        // track (associations): after a failure the pose is just the last one.
+        if (params_.reuse_map_points && !associations.empty()) {
+            ScopedTimer timer(last_stats_.ms_local_map);
+            last_stats_.reused = reuseLocalMap(id, prev_id);
         }
 
         // Create new points: every keypoint that's still unlinked and has a depth reading
@@ -190,7 +217,11 @@ void VisualOdometry::setKeyframe(FrameFeatures&& features, const cv::Mat& depth,
             if (!d) continue;                              // no depth here: can't place it in 3D
             const Eigen::Vector3d X_cam = camera_.backproject(new_kf.undistorted[k], *d);
             new_kf.map_point[k] = static_cast<int>(map_points_.size());   // the new point's id
-            map_points_.push_back(MapPoint{pose_ * X_cam, {{id, k}}});
+            map_points_.push_back(MapPoint{pose_ * X_cam, {{id, k}}, cv::Mat(), false, {-1, -1}});
+            if (params_.reuse_map_points) {
+                map_points_.back().descriptor = new_kf.features.descriptors.row(k).clone();
+                map_points_.back().origin = {id, k};
+            }
         }
 
         // Everything stored per keyframe must have one entry per graph node, or an id would
@@ -276,13 +307,28 @@ Pose VisualOdometry::track(const cv::Mat& gray, const cv::Mat& depth, const cv::
         if (accepted) {
             pose_ = candidate;
             last_stats_.success = true;
+            // Map reuse B: refine the pose on the local map's points (BA-refined, seen by many
+            // keyframes) instead of only on the keyframe's raw depth. The keyframe decision
+            // then uses the refined motion and the local-map inliers.
+            Pose motion = est.motion;
+            int decision_inliers = last_stats_.inliers;
+            if (params_.reuse_map_points && params_.track_local_map) {
+                ScopedTimer timer(last_stats_.ms_local_map);
+                Pose refined = pose_;
+                int map_inliers = 0;
+                if (refineOnLocalMap(current, gray.cols, gray.rows, refined, map_inliers)) {
+                    pose_ = refined;
+                    motion = relativePose(keyframe_pose_, pose_);
+                    decision_inliers = map_inliers;
+                }
+            }
             // Decide whether this frame becomes the new keyframe
-            const double movement = est.motion.translation().norm();
+            const double movement = motion.translation().norm();
             const double rotation_deg =
-                (Eigen::AngleAxisd(est.motion.rotation()).angle() * 180.0) / EIGEN_PI;
+                (Eigen::AngleAxisd(motion.rotation()).angle() * 180.0) / EIGEN_PI;
             if (movement > params_.max_translation ||
                 rotation_deg > params_.max_rotation_deg ||
-                last_stats_.inliers < params_.min_inliers) {
+                decision_inliers < params_.min_inliers) {
                 std::vector<std::pair<int, int>> associations;
                 for (int i : est.inliers) {
                     associations.emplace_back(matches[i].queryIdx, matches[i].trainIdx);
@@ -311,8 +357,9 @@ std::vector<MapPointView> VisualOdometry::mapPoints() const {
     std::vector<MapPointView> view;
     view.reserve(map_points_.size());
     for (const MapPoint& mp : map_points_) {
-        // A point is created by the keyframe that first saw it: its first observation.
-        const auto& [kf, kp] = mp.observations.front();
+        // A point is created by the keyframe that first saw it: its first observation (a point
+        // fused into another one has none left: then its origin).
+        const auto& [kf, kp] = mp.observations.empty() ? mp.origin : mp.observations.front();
         view.push_back({mp.position, kf, keyframes_[kf].features.keypoints[kp].pt,
                         static_cast<int>(mp.observations.size())});
     }
@@ -321,8 +368,12 @@ std::vector<MapPointView> VisualOdometry::mapPoints() const {
 
 MapStats VisualOdometry::mapStats() const {
     MapStats result;
-    result.points = static_cast<int>(map_points_.size());
     for (const MapPoint& mp : map_points_) {   // const&: read only, no copy of each point
+        if (mp.bad) {
+            ++result.bad;
+            continue;
+        }
+        ++result.points;
         const int obs = static_cast<int>(mp.observations.size());
         result.observations += obs;
         if (obs >= 3) {
@@ -370,7 +421,8 @@ std::optional<LocalBaJob> VisualOdometry::makeBaJob() const {
     std::unordered_map<int, int> point_to_ba;         // map point id -> BA point id
     for (int k = first_free; k < n; ++k) {
         for (int m : keyframes_[k].map_point) {
-            if (m != -1 && map_points_[m].observations.size() >= 2 && !point_to_ba.count(m)) {
+            if (m != -1 && !map_points_[m].bad && map_points_[m].observations.size() >= 2 &&
+                !point_to_ba.count(m)) {
                 point_to_ba[m] = static_cast<int>(point_ids.size());
                 point_ids.push_back(m);
             }
@@ -503,8 +555,274 @@ void VisualOdometry::applyBaResult(const LocalBaResult& result) {
     keyframe_pose_ = graph_.pose(keyframe_id_);
     pose_ = followKeyframe(keyframe_old, keyframe_pose_, pose_);
 
+    // Map reuse: a wrong projection match is worse than none, since BA trusts it. Drop the
+    // observations BA still couldn't fit.
+    if (params_.reuse_map_points) dropBadObservations(result.point_ids);
+
     ++ba_runs_;
     ba_seconds_ += result.seconds;
 }
 
-} // namespace rtvm
+// ---- Map reuse: tracking against the local map ----
+
+void VisualOdometry::addObservation(int m, int kf, int kp) {
+    MapPoint& mp = map_points_[m];
+    std::vector<int> others;
+    others.reserve(mp.observations.size());
+    for (const auto& [o, o_kp] : mp.observations) others.push_back(o);
+    covisibility_.addObservation(kf, others);
+    mp.observations.emplace_back(kf, kp);
+    keyframes_[kf].map_point[kp] = m;
+}
+
+void VisualOdometry::removeObservation(int m, int kf) {
+    MapPoint& mp = map_points_[m];
+    auto it = std::find_if(mp.observations.begin(), mp.observations.end(),
+                           [kf](const auto& o) { return o.first == kf; });
+    if (it == mp.observations.end()) return;
+    const int kp = it->second;
+    mp.observations.erase(it);
+    std::vector<int> others;
+    for (const auto& [o, o_kp] : mp.observations) others.push_back(o);
+    covisibility_.removeObservation(kf, others);
+    if (keyframes_[kf].map_point[kp] == m) keyframes_[kf].map_point[kp] = -1;
+}
+
+std::vector<LocalMapPoint> VisualOdometry::localMap(int center, int num_recent,
+                                                    const std::vector<int>& exclude) const {
+    const std::vector<int> kfs =
+        selectLocalKeyframes(covisibility_, center, params_.local_map_covisible, num_recent,
+                             static_cast<int>(keyframes_.size()));
+    std::vector<char> taken(map_points_.size(), 0);   // each point once
+    for (int m : exclude) taken[m] = 1;
+    std::vector<LocalMapPoint> points;
+    for (int kf : kfs) {
+        for (int m : keyframes_[kf].map_point) {
+            if (m == -1 || taken[m] || map_points_[m].bad) continue;
+            taken[m] = 1;
+            points.push_back({m, map_points_[m].position, map_points_[m].descriptor});
+            if (static_cast<int>(points.size()) >= params_.local_map_max_points) return points;
+        }
+    }
+    return points;
+}
+
+int VisualOdometry::reuseLocalMap(int id, int center) {
+    Keyframe& kf = keyframes_[id];
+    // Points already linked through the associations are left out (one observation per
+    // keyframe), and so are keypoints that already have a point (fusion is stage C's job).
+    std::vector<int> linked;
+    std::vector<bool> skip(kf.map_point.size(), false);
+    for (std::size_t k = 0; k < kf.map_point.size(); ++k) {
+        if (kf.map_point[k] != -1) {
+            linked.push_back(kf.map_point[k]);
+            skip[k] = true;
+        }
+    }
+    const std::vector<LocalMapPoint> points = localMap(center, params_.local_map_recent, linked);
+    const std::vector<ProjectedPoint> projected =
+        projectMapPoints(points, pose_, camera_, kf.depth.cols, kf.depth.rows);
+    const std::vector<ProjectionMatch> matches = matchByProjection(
+        projected, points, kf.undistorted, kf.features.descriptors, params_.projection_match, skip);
+    for (const ProjectionMatch& match : matches) {
+        addObservation(points[match.point].id, id, match.keypoint);
+    }
+    reused_observations_ += static_cast<int>(matches.size());
+    return static_cast<int>(matches.size());
+}
+
+bool VisualOdometry::refineOnLocalMap(const FrameFeatures& current, int width, int height,
+                                      Pose& pose, int& inliers) {
+    if (current.keypoints.empty()) return false;
+    const std::vector<LocalMapPoint> points = localMap(keyframe_id_, params_.local_map_recent);
+    const std::vector<ProjectedPoint> projected =
+        projectMapPoints(points, pose, camera_, width, height);
+    std::vector<cv::Point2f> raw;
+    cv::KeyPoint::convert(current.keypoints, raw);
+    const std::vector<Eigen::Vector2d> undistorted = undistortPixels(raw, camera_);
+    const std::vector<ProjectionMatch> matches = matchByProjection(
+        projected, points, undistorted, current.descriptors, params_.projection_match);
+    last_stats_.map_matches = static_cast<int>(matches.size());
+    if (static_cast<int>(matches.size()) < params_.min_local_map_inliers) return false;
+
+    // PnP on the map points, starting from the keyframe PnP pose. Undistorted pixels: no
+    // distortion coefficients.
+    std::vector<cv::Point3f> object;
+    std::vector<cv::Point2f> image;
+    for (const ProjectionMatch& match : matches) {
+        const Eigen::Vector3d& X = points[match.point].position;
+        const Eigen::Vector2d& u = undistorted[match.keypoint];
+        object.emplace_back(static_cast<float>(X.x()), static_cast<float>(X.y()),
+                            static_cast<float>(X.z()));
+        image.emplace_back(static_cast<float>(u.x()), static_cast<float>(u.y()));
+    }
+    const Pose world_to_camera = pose.inverse();
+    cv::Mat R_cv(3, 3, CV_64F), rvec, tvec(3, 1, CV_64F);
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) R_cv.at<double>(r, c) = world_to_camera.linear()(r, c);
+        tvec.at<double>(r) = world_to_camera.translation()(r);
+    }
+    cv::Rodrigues(R_cv, rvec);
+    std::vector<int> inlier_ids;
+    const bool ok = cv::solvePnPRansac(object, image, cameraMatrix(camera_), cv::noArray(), rvec,
+                                       tvec, /*useExtrinsicGuess=*/true, 100, 2.0f, 0.99,
+                                       inlier_ids);
+    inliers = static_cast<int>(inlier_ids.size());
+    last_stats_.map_inliers = inliers;
+    if (!ok || inliers < params_.min_local_map_inliers) return false;
+
+    cv::Rodrigues(rvec, R_cv);
+    Pose refined_w2c = Pose::Identity();
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) refined_w2c.linear()(r, c) = R_cv.at<double>(r, c);
+        refined_w2c.translation()(r) = tvec.at<double>(r);
+    }
+    const Pose refined = refined_w2c.inverse();
+    // A refinement is a small correction; a big jump means wrong matches: keep the PnP pose.
+    const Pose change = relativePose(pose, refined);
+    const double rotation_deg = Eigen::AngleAxisd(change.rotation()).angle() * 180.0 / EIGEN_PI;
+    if (change.translation().norm() > params_.max_refine_translation ||
+        rotation_deg > params_.max_refine_rotation_deg) {
+        return false;
+    }
+    pose = refined;
+    last_stats_.map_refined = true;
+    ++refined_frames_;
+    return true;
+}
+
+void VisualOdometry::dropBadObservations(const std::vector<int>& point_ids) {
+    const double max2 = params_.max_reprojection_px * params_.max_reprojection_px;
+    for (int m : point_ids) {
+        MapPoint& mp = map_points_[m];
+        if (mp.bad || mp.observations.size() < 2) continue;
+        std::vector<int> drop;   // keyframes whose observation doesn't fit
+        for (std::size_t i = 1; i < mp.observations.size(); ++i) {   // never the creating one
+            const auto& [kf, kp] = mp.observations[i];
+            const Eigen::Vector3d X = graph_.pose(kf).inverse() * mp.position;
+            if (X.z() <= 0.05 ||
+                (camera_.project(X) - keyframes_[kf].undistorted[kp]).squaredNorm() > max2) {
+                drop.push_back(kf);
+            }
+        }
+        for (int kf : drop) removeObservation(m, kf);
+        dropped_observations_ += static_cast<int>(drop.size());
+    }
+}
+
+void VisualOdometry::fusePoints(int keep, int drop) {
+    const std::vector<std::pair<int, int>> observations = map_points_[drop].observations;
+    for (const auto& [kf, kp] : observations) {
+        removeObservation(drop, kf);   // the keypoint is free now
+        const auto& keep_obs = map_points_[keep].observations;
+        const bool seen = std::any_of(keep_obs.begin(), keep_obs.end(),
+                                      [kf = kf](const auto& o) { return o.first == kf; });
+        // keep already seen in this keyframe (by another keypoint): this keypoint stays free,
+        // so the point still has at most one observation per keyframe.
+        if (!seen) addObservation(keep, kf, kp);
+    }
+    map_points_[drop].bad = true;
+    ++fused_points_;
+}
+
+void VisualOdometry::fuseAndAdjustAll(const std::vector<Pose>& before) {
+    // 1. The pose graph moved the keyframes, not the points: move each point with the keyframe
+    //    that created it.
+    for (MapPoint& mp : map_points_) {
+        if (mp.bad || mp.observations.empty()) continue;
+        const int kf = mp.observations.front().first;
+        mp.position = graph_.pose(kf) * before[kf].inverse() * mp.position;
+    }
+
+    // 2. Around each loop: project the old keyframe's local map into the new loop keyframe and
+    //    its most covisible keyframes. A keypoint that has another point: the same physical
+    //    point seen twice -> fuse. A free keypoint: one more observation.
+    for (const LoopRecord& loop : loops_) {
+        std::vector<int> targets = {loop.to};
+        const auto covisible = covisibility_.covisibleKeyframes(loop.to);
+        for (std::size_t i = 0; i < covisible.size() && i < 5; ++i) {
+            targets.push_back(covisible[i].first);
+        }
+        for (int t : targets) {
+            const std::vector<LocalMapPoint> points = localMap(loop.from, 0);
+            Keyframe& kf = keyframes_[t];
+            const std::vector<ProjectedPoint> projected =
+                projectMapPoints(points, graph_.pose(t), camera_, kf.depth.cols, kf.depth.rows);
+            const std::vector<ProjectionMatch> matches = matchByProjection(
+                projected, points, kf.undistorted, kf.features.descriptors,
+                params_.projection_match);
+            for (const ProjectionMatch& match : matches) {
+                const int m = points[match.point].id;
+                if (map_points_[m].bad) continue;          // fused away a moment ago
+                const int existing = kf.map_point[match.keypoint];
+                if (existing == m) continue;
+                if (existing == -1) {
+                    const auto& obs = map_points_[m].observations;
+                    const bool seen = std::any_of(obs.begin(), obs.end(),
+                                                  [t](const auto& o) { return o.first == t; });
+                    if (!seen) addObservation(m, t, match.keypoint);
+                    continue;
+                }
+                if (map_points_[existing].bad) continue;
+                // Keep the point with more observations (ties: the older one).
+                const std::size_t n_m = map_points_[m].observations.size();
+                const std::size_t n_e = map_points_[existing].observations.size();
+                const bool keep_m = n_m > n_e || (n_m == n_e && m < existing);
+                if (keep_m) fusePoints(m, existing);
+                else fusePoints(existing, m);
+            }
+        }
+    }
+
+    // 3. One BA over all keyframes and every point seen at least twice; keyframes 0 and 1 fixed.
+    LocalBaJob job;
+    std::vector<int> kf_to_ba(keyframes_.size(), -1);
+    std::vector<int> count;   // observations per BA pose
+    for (int m = 0; m < static_cast<int>(map_points_.size()); ++m) {
+        const MapPoint& mp = map_points_[m];
+        if (mp.bad || mp.observations.size() < 2) continue;
+        for (const auto& [kf, kp] : mp.observations) {
+            if (kf_to_ba[kf] == -1) kf_to_ba[kf] = 0;   // marks: in the problem
+        }
+    }
+    for (int kf = 0; kf < static_cast<int>(keyframes_.size()); ++kf) {
+        if (kf_to_ba[kf] == -1) continue;
+        kf_to_ba[kf] = static_cast<int>(job.keyframe_ids.size());
+        job.keyframe_ids.push_back(kf);
+        job.poses.push_back(graph_.pose(kf));
+    }
+    if (job.keyframe_ids.size() < 3) return;
+    count.assign(job.keyframe_ids.size(), 0);
+    for (int m = 0; m < static_cast<int>(map_points_.size()); ++m) {
+        const MapPoint& mp = map_points_[m];
+        if (mp.bad || mp.observations.size() < 2) continue;
+        const int j = static_cast<int>(job.point_ids.size());
+        job.point_ids.push_back(m);
+        job.points.push_back(mp.position);
+        for (const auto& [kf, kp] : mp.observations) {
+            const Keyframe& k = keyframes_[kf];
+            const double depth = depthAt(k.depth, k.features.keypoints[kp].pt).value_or(0.0);
+            job.observations.push_back({kf_to_ba[kf], j, k.undistorted[kp], depth});
+            ++count[kf_to_ba[kf]];
+        }
+    }
+    // Fixed: keyframes 0 and 1 (or the two oldest in the problem, if those aren't in it) and,
+    // as in local BA, keyframes with too few observations to be well constrained.
+    const int fix_below = std::max(2, job.keyframe_ids[1] + 1);
+    for (std::size_t i = 0; i < job.keyframe_ids.size(); ++i) {
+        job.fixed.push_back(job.keyframe_ids[i] < fix_below ||
+                            count[i] < params_.ba_min_observations);
+    }
+    job.frame = static_cast<int>(anchors_.size());
+    const LocalBaResult result =
+        solveLocalBa(job, camera_, params_.ba_depth_noise, params_.ceres_threads);
+    for (std::size_t i = 0; i < result.keyframe_ids.size(); ++i) {
+        if (!result.fixed[i]) graph_.setPose(result.keyframe_ids[i], result.poses[i]);
+    }
+    for (std::size_t j = 0; j < result.point_ids.size(); ++j) {
+        map_points_[result.point_ids[j]].position = result.points[j];
+    }
+    full_ba_seconds_ = result.seconds;
+}
+
+}  // namespace rtvm

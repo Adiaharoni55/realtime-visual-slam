@@ -12,6 +12,7 @@
 #include "rtvm/bounded_queue.hpp"
 #include "rtvm/camera.hpp"
 #include "rtvm/features.hpp"
+#include "rtvm/local_map.hpp"
 #include "rtvm/loop_detector.hpp"
 #include "rtvm/pose.hpp"
 #include "rtvm/pose_graph.hpp"
@@ -43,6 +44,26 @@ struct VoParams {
     // true (async): on a back-end thread, on a copy of the window; track() goes on and applies
     // the result at the start of a later frame (results then depend on timing).
     bool async_ba = false;
+
+    // Map-point reuse: tracking against the local map (see local_map.hpp). All off = the
+    // v1.0.1 behavior, unchanged. The stages build on each other (B and C need A).
+    // A: a new keyframe re-finds the points of the local map (guided matching) and adds them as
+    //    observations of those points, instead of creating new ones.
+    bool reuse_map_points = false;
+    // B: every frame refines its PnP pose with a second PnP on the local map's points.
+    bool track_local_map = false;
+    // C: in optimize(), after the pose graph: fuse duplicated points around each loop, then one
+    //    BA over all keyframes (0 and 1 fixed).
+    bool fuse_after_loops = false;
+    int local_map_covisible = 15;                   // most covisible keyframes in the local map
+    int local_map_recent = 5;                       // plus the newest keyframes
+    int local_map_max_points = 3000;                // at most this many points
+    ProjectionMatchParams projection_match;         // guided matching window and thresholds
+    double max_reprojection_px = 3.0;               // after BA: drop reused observations
+                                                    // still farther off than this
+    int min_local_map_inliers = 30;                 // B: fewer -> keep the keyframe PnP pose
+    double max_refine_translation = 0.10;           // B: the refined pose may move at most this
+    double max_refine_rotation_deg = 5.0;           //    far from the keyframe PnP pose
 };
 
 // One local BA problem, copied out of the map (a snapshot), so it can be solved anywhere,
@@ -109,6 +130,14 @@ struct TrackStats {
     double ms_loop_verify = 0.0;                    // matching + PnP against the loop candidate
     double ms_ba = 0.0;                             // local bundle adjustment (async: only the
                                                     // snapshot and applying a result)
+    double ms_local_map = 0.0;                      // map reuse: local map, projection, matching,
+                                                    // refinement (0 when off)
+
+    // Map reuse (0 when off)
+    int map_matches = 0;                            // B: local-map points matched in this frame
+    int map_inliers = 0;                            // B: of those, PnP inliers
+    bool map_refined = false;                       // B: the pose was refined on the local map
+    int reused = 0;                                 // A: observations added to existing points
 
     // Local BA (async only; sync applies every result at once)
     int ba_applied_delay = -1;                      // a result was applied this frame: how many
@@ -147,6 +176,7 @@ struct MapStats {
     int points = 0;
     int observations = 0;      // summed over all points
     int points_3plus = 0;      // points seen by at least 3 keyframes
+    int bad = 0;               // map reuse: points fused into another one (not counted above)
 };
 
 // An accepted loop-closure edge, as measured by PnP.
@@ -194,11 +224,9 @@ public:
     // current poses, so poses refined by local BA aren't pulled back to the old PnP values.
     // Afterwards trajectory() returns the corrected poses. Call once, at the end.
     // Tracking state isn't updated. Calls finish() first.
-    void optimize() {
-        finish();
-        graph_.refreshChainEdges();
-        graph_.optimize(params_.ceres_threads);
-    }
+    // Map reuse stage C (fuse_after_loops): then fuses duplicated points around each loop and
+    // runs one BA over all keyframes.
+    void optimize();
 
     // Async BA: waits for the job still waiting or being solved, applies its result, and stops
     // the back-end thread. Call after the last track(): until then the newest keyframes may not
@@ -212,6 +240,12 @@ public:
     double baSeconds() const { return ba_seconds_; }     // their total solve time (s)
     int baJobsDropped() const { return ba_jobs_dropped_; }   // async: replaced by a newer job
     int baDelayFrames() const { return ba_delay_frames_; }   // async: summed result delays (frames)
+    // Map reuse counters (0 when off)
+    int reusedObservations() const { return reused_observations_; }   // A: added by guided matching
+    int droppedObservations() const { return dropped_observations_; } // removed after BA (> max px)
+    int refinedFrames() const { return refined_frames_; }             // B: poses refined
+    int fusedPoints() const { return fused_points_; }                 // C: points merged
+    double fullBaSeconds() const { return full_ba_seconds_; }         // C: the final BA
     int keyframes() const { return graph_.numNodes(); }
     const TrackStats& lastStats() const { return last_stats_; }
     const FrameKeypoints& lastKeypoints() const { return last_keypoints_; }
@@ -240,6 +274,13 @@ private:
     struct MapPoint {
         Eigen::Vector3d position;                          // world coordinates
         std::vector<std::pair<int, int>> observations;     // (keyframe id, keypoint index)
+        // Map reuse only:
+        cv::Mat descriptor;                                // representative ORB descriptor (its
+                                                           // first observation's)
+        bool bad = false;                                  // fused into another point: unused,
+                                                           // but kept, so ids stay stable
+        std::pair<int, int> origin{-1, -1};                // the creating observation (kept for
+                                                           // the viewer even if fused away)
     };
 
     // Configuration
@@ -264,6 +305,12 @@ private:
     double ba_seconds_ = 0.0;
     int ba_jobs_dropped_ = 0;
     int ba_delay_frames_ = 0;
+    CovisibilityGraph covisibility_;                // map reuse: shared points between keyframes
+    int reused_observations_ = 0;
+    int dropped_observations_ = 0;
+    int refined_frames_ = 0;
+    int fused_points_ = 0;
+    double full_ba_seconds_ = 0.0;
 
     // Per-frame records
     TrackStats last_stats_;
@@ -286,6 +333,31 @@ private:
     void applyBaResult(const LocalBaResult& result);
     // Async: applies a result if the back end has one ready; never waits.
     void applyReadyBaResult();
+
+    // ---- Map reuse (only called when params_.reuse_map_points) ----
+    // Point m gets an observation (keyframe kf, keypoint kp); keeps covisibility up to date.
+    void addObservation(int m, int kf, int kp);
+    // Removes point m's observation in keyframe kf (the keypoint loses its point).
+    void removeObservation(int m, int kf);
+    // The local map of keyframe `center`: the points of selectLocalKeyframes, each once, not
+    // bad, none of `exclude`, at most local_map_max_points.
+    std::vector<LocalMapPoint> localMap(int center, int num_recent,
+                                        const std::vector<int>& exclude = {}) const;
+    // A: guided matching of the local map into the new keyframe id (center: the keyframe it
+    // was tracked from). Matched free keypoints become observations. Returns how many.
+    int reuseLocalMap(int id, int center);
+    // B: refines pose (this frame's, from PnP against the keyframe) on the local map.
+    // Returns true if it was refined; inliers = the local-map PnP inliers.
+    bool refineOnLocalMap(const FrameFeatures& current, int width, int height, Pose& pose,
+                          int& inliers);
+    // After BA: drops observations of these points that BA couldn't fit (> max_reprojection_px),
+    // never a point's creating observation.
+    void dropBadObservations(const std::vector<int>& point_ids);
+    // C: merges point drop into keep.
+    void fusePoints(int keep, int drop);
+    // C: moves points with their keyframes (before -> after the pose graph), fuses duplicates
+    // around each loop, then BA over all keyframes.
+    void fuseAndAdjustAll(const std::vector<Pose>& before);
 
     // Async BA. Tracking thread and back end share only the two queues (they lock inside);
     // everything else in this class is used by the tracking thread only. Pointers: the queues

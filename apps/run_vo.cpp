@@ -34,7 +34,8 @@ void printUsage(const char* program) {
               << " [--vocab <file>] [--ba] [--backend sync|async]"
               << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>] [--viz-light]"
               << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]"
-              << " [--pipeline] [--queue-size <n>] [--max-frames <n>] [--realtime]\n";
+              << " [--pipeline] [--queue-size <n>] [--max-frames <n>] [--realtime]"
+              << " [--map-reuse] [--map-reuse-stage A|B|C] [--out <dir>]\n";
 }
 
 // One frame on its way through the stages: load -> segment -> track. In --pipeline mode the
@@ -82,6 +83,10 @@ int main(int argc, char** argv) {
                               // replaces the one waiting there (drop oldest). Implies --pipeline.
     bool async_ba = false;    // --backend async: local BA on a back-end thread (with --ba);
                               // sync (default): inside track(), which waits for it
+    // --map-reuse: track against the local map (all stages); --map-reuse-stage A|B|C: only up
+    // to that stage (A: observations, B: + pose refinement, C: + fusion and full BA at the end).
+    char map_reuse_stage = 0;  // 0 = off
+    std::string out_dir = "output";   // --out: where the trajectories and CSVs go
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--vocab") {
@@ -140,6 +145,22 @@ int main(int argc, char** argv) {
                 return 1;
             }
             async_ba = mode == "async";
+        } else if (arg == "--map-reuse") {
+            map_reuse_stage = 'C';
+        } else if (arg == "--map-reuse-stage" || arg == "--out") {
+            if (i + 1 >= argc) {   // no value after the flag
+                printUsage(argv[0]);
+                return 1;
+            }
+            const std::string value = argv[++i];
+            if (arg == "--out") {
+                out_dir = value;
+            } else if (value == "A" || value == "B" || value == "C") {
+                map_reuse_stage = value[0];
+            } else {
+                std::cerr << "--map-reuse-stage must be A, B or C, got " << value << '\n';
+                return 1;
+            }
         } else if (arg == "--pipeline") {
             pipeline = true;
         } else if (arg == "--realtime") {
@@ -182,7 +203,7 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    const std::filesystem::path output_dir = "output";
+    const std::filesystem::path output_dir = out_dir;
     std::filesystem::create_directories(output_dir);
 
     std::string dir = positional[0];
@@ -196,6 +217,9 @@ int main(int argc, char** argv) {
     params.local_ba = local_ba;
     params.ceres_threads = ceres_threads;
     params.async_ba = async_ba;
+    params.reuse_map_points = map_reuse_stage >= 'A';
+    params.track_local_map = map_reuse_stage >= 'B';
+    params.fuse_after_loops = map_reuse_stage >= 'C';
     if (cv_threads >= 0) cv::setNumThreads(cv_threads);   // 0 or 1: OpenCV runs single-threaded
 
     std::cout << "Threads: Ceres " << ceres_threads << ", ONNX Runtime "
@@ -214,6 +238,10 @@ int main(int argc, char** argv) {
     std::cout << "Local BA: "
               << (params.local_ba ? "on (window " + std::to_string(params.ba_window) + ", " +
                                         (async_ba ? "async" : "sync") + ")"
+                                  : std::string("off"))
+              << '\n';
+    std::cout << "Map reuse: "
+              << (map_reuse_stage ? std::string("on, up to stage ") + map_reuse_stage
                                   : std::string("off"))
               << '\n';
 
@@ -525,7 +553,14 @@ int main(int argc, char** argv) {
               << (output_dir / "stats.csv").string() << '\n'
               << "Map: " << map.points << " points, " << map.observations << " observations ("
               << (map.points > 0 ? double(map.observations) / map.points : 0.0)
-              << " per point), " << map.points_3plus << " seen by 3+ keyframes\n";
+              << " per point), " << map.points_3plus << " seen by 3+ keyframes ("
+              << (map.points > 0 ? 100.0 * map.points_3plus / map.points : 0.0) << "%)\n";
+    if (params.reuse_map_points) {
+        std::cout << "Map reuse: " << vo.reusedObservations() << " observations re-found, "
+                  << vo.droppedObservations() << " dropped after BA, " << vo.refinedFrames()
+                  << " poses refined on the local map, " << vo.fusedPoints() << " points fused ("
+                  << map.bad << " bad), full BA " << 1000.0 * vo.fullBaSeconds() << " ms\n";
+    }
 
     return 0;
 }
