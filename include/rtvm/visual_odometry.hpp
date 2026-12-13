@@ -50,7 +50,7 @@ struct VoParams {
     // ones. Off = the v1.0.1 behavior, unchanged. (Per-frame refinement on the local map and
     // point fusion after loops were measured worse and removed: docs/failure-analysis.md,
     // section 12, tag exp/map-reuse-bc.)
-    bool reuse_map_points = false;
+    bool reuse_map_points = true;
     int local_map_covisible = 15;                   // most covisible keyframes in the local map
     int local_map_recent = 5;                       // plus the newest keyframes
     int local_map_max_points = 3000;                // at most this many points
