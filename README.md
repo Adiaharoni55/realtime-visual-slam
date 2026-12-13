@@ -6,10 +6,9 @@
 
 https://github.com/user-attachments/assets/cb3e85a7-1e43-4055-bada-8f66b1e35d16
 
-*Loop closure on TUM fr2/desk: back at its start, the camera recognizes the place, and the pose graph pulls the drifted path (blue) onto the ground truth (gray). The live position error drops from 16 cm to 1.5 cm.*
+*Loop closure on TUM fr2/desk: back at its start, the camera recognizes the place, and the pose graph pulls the drifted path (blue) onto the ground truth (gray), and the dense map, built live from SLAM's keyframes, pulls together with it. The live position error drops from 16 cm to 1.5 cm.*
 
 ![The room map of TUM fr1/room in Rerun: obstacles rise to their height, colored by furniture label (red: chairs), walls in teal, an A* path in green for a 14 cm robot, and the narrowest point (magenta ring). Right: the same map from above.](docs/images/fr1_room_map_rerun.png)
-
 
 *The room map of TUM fr1/room in Rerun: obstacles at their height, colored by furniture label (red: chairs), walls in teal, an A\* path for a 14 cm robot, and the narrowest point (magenta ring); right, the same map from above.*
 
