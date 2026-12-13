@@ -183,7 +183,7 @@ The Docker image (Linux, GCC) and the native macOS build (Clang) run the same co
 
 ## 12. Map reuse: per-frame refinement and fusion after loops didn't help
 
-Map reuse has three stages (docs/map-reuse.md). Stage A (new keyframes re-find existing map points) was kept. Stages B and C were measured and stay off. ATE in cm, BA + loop closure, mean ± std over 5 runs (`--start 0..4`, `--ceres-threads 1`):
+Map reuse has three stages (docs/map-reuse.md). Stage A (new keyframes re-find existing map points) was kept. Stages B and C were measured and removed; their code is in the tag `exp/map-reuse-bc` (`--map-reuse-stage B` / `C`). ATE in cm, BA + loop closure, mean ± std over 5 runs (`--start 0..4`, `--ceres-threads 1`):
 
 | Sequence | Without reuse | A | B (+ refine every frame) | C (+ fuse after loops, full BA) |
 | --- | --- | --- | --- | --- |
@@ -195,6 +195,8 @@ Map reuse has three stages (docs/map-reuse.md). Stage A (new keyframes re-find e
 **B makes runs unstable.** It re-estimates every frame's pose by PnP against the local map. With BA only (no loops), the spread over 5 starts grows from 0.02 to 2.34 cm on fr1/desk and from 0.02 to 1.22 cm on fr1/room. The mean on fr1/room goes back from 21.7 (A) to 27.8 cm. A refined pose that is slightly off becomes the reference for the next keyframe, and its errors aren't averaged out the way BA averages them. It also amplifies Ceres's multithreading noise: with 4 threads two identical B runs differ, while A stays byte-identical.
 
 **C hurts fr2/desk.** The full BA after loop closure lowers rotation error (1.89° → 1.49°) but raises ATE from 5.61 to 7.49 cm. This is the same interaction as section 6: loop edges are imprecise, and a full BA with all fused points spreads their error over the whole map.
+
+**A on repeating texture (fr3/structure_texture_far).** Guided matching is where wrong matches on repeating texture would show up, so this scene was checked separately (5 runs). Local BA: 4.55 ± 0.39 → 1.13 ± 0.03 cm. The same 6 loops are accepted, with the same errors, none wrong. But BA + loop closure gets worse, 5.29 ± 0.06 → 6.10 ± 0.05 cm: these loop edges are off by 6–27 cm (section 7), and BA alone is now far more precise than that, so the pose graph pulls the trajectory toward the imprecise loops (section 6). Weighting edges by their uncertainty (next steps) is what this needs.
 
 **Cost of A.** Points are seen 1.8–2.5 times instead of 1.3–1.5 times, so each local BA has more observations and more fixed keyframes: ms per frame goes from 20–26 to 27–43, almost all of it local BA (fr2/desk: 4.6 → 11.5 ms). In the real-time configuration it still fits: fr2/desk, pipeline + async BA, 0 frames over 33 ms (worst gap 16 ms).
 
@@ -209,7 +211,7 @@ Map reuse has three stages (docs/map-reuse.md). Stage A (new keyframes re-find e
 | Single runs can mislead (sections 9 and 11) | report mean ± std over 5 runs | Done (v0.3) |
 | BA and loop closure interact; imprecise loops hurt (sections 6 and 8) | weight edges by their uncertainty | Planned |
 | Points seen by too few keyframes | map reuse: re-find local-map points at new keyframes (section 12) | Done (v1.1) |
-| Merged map points + full BA after loops; per-frame refinement on the local map (section 12) | tried behind `--map-reuse-stage C` / `B`: worse on fr2/desk / unstable | Tried, off |
+| Merged map points + full BA after loops; per-frame refinement on the local map (section 12) | tried (tag `exp/map-reuse-bc`): C worse on fr2/desk, B unstable | Tried, removed |
 | Failures while facing the ceiling: too little valid depth (section 9) | keep the motion through failed frames instead of losing it | Planned |
 | Bad regions at depth edges (section 9) | test the hypothesis: mask the patch by hand vs. random patches | Planned |
 | Desk chosen as the floor; desks erased by rays; one-frame labels (section 10) | slab per plane, more RANSAC tries; one update per cell per frame; one vote per cell per frame | Done (v0.4) |

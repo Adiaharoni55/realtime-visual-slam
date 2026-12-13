@@ -1,7 +1,8 @@
 """Map-point reuse: accuracy and map statistics of one stage, over repeated runs.
 
 Usage: python scripts/map_reuse_runs.py <stage> [--jobs N] [--timing]
-         stage: base (flag off), A, B or C (--map-reuse-stage)
+         stage: base (--no-map-reuse) or A (--map-reuse). Stages B and C (measured worse,
+         removed) are in the tag exp/map-reuse-bc, with this script's version that runs them.
        python scripts/map_reuse_runs.py --table      (all stages measured so far, side by side)
 
 For fr1/xyz, fr1/desk, fr2/desk and fr1/room, with BA and with BA + loop closure, runs
@@ -9,8 +10,8 @@ rtvm_run_vo with --start 0..4 (N runs at a time, each into its own output folder
   ATE (cm) and rotation ATE (deg): evo_ape --align, translation / angle_deg
   RPE (cm): evo_rpe --align, 30 frames, all pairs (as noise_runs.py)
   observations per map point, the share of points seen by 3+ keyframes, loops, failed frames
-Accuracy runs use --ceres-threads 1: multithreaded Ceres sums in a varying order, and with
-stage B the tiny differences change RANSAC decisions, so repeated runs would differ.
+Accuracy runs use --ceres-threads 1: multithreaded Ceres sums in a varying order, so repeated
+runs could differ slightly.
 --timing: also runs --start 0 of each configuration alone (one at a time, default Ceres
 threads) for ms per frame.
 Results: output/map_reuse/<stage>.csv; --table prints mean ± std per stage.
@@ -32,7 +33,7 @@ SEQUENCES = [
 ]
 MODES = [("BA", ["--ba"]), ("BA+loops", ["--ba", "--vocab", "models/orb_vocab.bin"])]
 STARTS = [0, 1, 2, 3, 4]
-STAGES = ["base", "A", "B", "C"]
+STAGES = ["base", "A"]
 OUT = "output/map_reuse"
 FIELDS = ["stage", "sequence", "mode", "start", "ate_cm", "rot_deg", "rpe_cm", "obs_per_point",
           "share_3plus", "loops", "failed", "ms_per_frame"]
@@ -48,7 +49,7 @@ def rmse(evo_output):
 
 def one_run(stage, seq_name, seq, camera, mode, extra, start, threads=["--ceres-threads", "1"]):
     out_dir = f"{OUT}/runs/{stage}_{seq_name.replace('/', '_')}_{mode}_{start}"
-    flags = [] if stage == "base" else ["--map-reuse-stage", stage]
+    flags = ["--no-map-reuse"] if stage == "base" else ["--map-reuse"]
     out = run(["./build/release/rtvm_run_vo", seq, camera, *extra, *flags, *threads,
                "--start", str(start), "--out", out_dir])
     traj, gt = f"{out_dir}/trajectory.txt", f"{seq}/groundtruth.txt"

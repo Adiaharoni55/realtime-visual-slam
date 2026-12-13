@@ -35,7 +35,7 @@ void printUsage(const char* program) {
               << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>] [--viz-light]"
               << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]"
               << " [--pipeline] [--queue-size <n>] [--max-frames <n>] [--realtime]"
-              << " [--map-reuse | --no-map-reuse] [--map-reuse-stage A|B|C] [--out <dir>]\n";
+              << " [--map-reuse | --no-map-reuse] [--out <dir>]\n";
 }
 
 // One frame on its way through the stages: load -> segment -> track. In --pipeline mode the
@@ -83,11 +83,9 @@ int main(int argc, char** argv) {
                               // replaces the one waiting there (drop oldest). Implies --pipeline.
     bool async_ba = false;    // --backend async: local BA on a back-end thread (with --ba);
                               // sync (default): inside track(), which waits for it
-    // --map-reuse: stage A (new keyframes re-find local-map points: more observations per
-    // point); --no-map-reuse: off. --map-reuse-stage A|B|C: experiments, up to that stage
-    // (B: + per-frame pose refinement, C: + fusion and full BA after loops; both measured worse,
-    // see docs/map-reuse.md).
-    char map_reuse_stage = 0;  // 0 = off
+    // --map-reuse: new keyframes re-find the local map's points (more observations per point,
+    // see docs/map-reuse.md); --no-map-reuse: off.
+    bool map_reuse = rtvm::VoParams{}.reuse_map_points;   // the library default
     std::string out_dir = "output";   // --out: where the trajectories and CSVs go
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -148,23 +146,15 @@ int main(int argc, char** argv) {
             }
             async_ba = mode == "async";
         } else if (arg == "--map-reuse") {
-            map_reuse_stage = 'A';
+            map_reuse = true;
         } else if (arg == "--no-map-reuse") {
-            map_reuse_stage = 0;
-        } else if (arg == "--map-reuse-stage" || arg == "--out") {
+            map_reuse = false;
+        } else if (arg == "--out") {
             if (i + 1 >= argc) {   // no value after the flag
                 printUsage(argv[0]);
                 return 1;
             }
-            const std::string value = argv[++i];
-            if (arg == "--out") {
-                out_dir = value;
-            } else if (value == "A" || value == "B" || value == "C") {
-                map_reuse_stage = value[0];
-            } else {
-                std::cerr << "--map-reuse-stage must be A, B or C, got " << value << '\n';
-                return 1;
-            }
+            out_dir = argv[++i];
         } else if (arg == "--pipeline") {
             pipeline = true;
         } else if (arg == "--realtime") {
@@ -221,9 +211,7 @@ int main(int argc, char** argv) {
     params.local_ba = local_ba;
     params.ceres_threads = ceres_threads;
     params.async_ba = async_ba;
-    params.reuse_map_points = map_reuse_stage >= 'A';
-    params.track_local_map = map_reuse_stage >= 'B';
-    params.fuse_after_loops = map_reuse_stage >= 'C';
+    params.reuse_map_points = map_reuse;
     if (cv_threads >= 0) cv::setNumThreads(cv_threads);   // 0 or 1: OpenCV runs single-threaded
 
     std::cout << "Threads: Ceres " << ceres_threads << ", ONNX Runtime "
@@ -245,8 +233,7 @@ int main(int argc, char** argv) {
                                   : std::string("off"))
               << '\n';
     std::cout << "Map reuse: "
-              << (map_reuse_stage ? std::string("on, up to stage ") + map_reuse_stage
-                                  : std::string("off"))
+              << (map_reuse ? "on" : "off")
               << '\n';
 
     auto frames = rtvm::associateTum(rtvm::readTumFileList(dir + "/rgb.txt"),
@@ -561,9 +548,7 @@ int main(int argc, char** argv) {
               << (map.points > 0 ? 100.0 * map.points_3plus / map.points : 0.0) << "%)\n";
     if (params.reuse_map_points) {
         std::cout << "Map reuse: " << vo.reusedObservations() << " observations re-found, "
-                  << vo.droppedObservations() << " dropped after BA, " << vo.refinedFrames()
-                  << " poses refined on the local map, " << vo.fusedPoints() << " points fused ("
-                  << map.bad << " bad), full BA " << 1000.0 * vo.fullBaSeconds() << " ms\n";
+                  << vo.droppedObservations() << " dropped after BA\n";
     }
 
     return 0;

@@ -1,7 +1,8 @@
 # Map-point reuse (tracking against the local map)
 
 Flag: `VoParams::reuse_map_points`; `rtvm_run_vo --map-reuse` / `--no-map-reuse` (stage A).
-`--map-reuse-stage A|B|C` runs the experimental stages B and C too.
+Stages B and C were measured worse and removed; their code (with `--map-reuse-stage A|B|C`) is
+in the tag `exp/map-reuse-bc`.
 
 ## Decision rule (written before measuring)
 
@@ -70,8 +71,10 @@ Real time (`python scripts/bench_realtime.py 5 "pipeline + async BA"`, fr2/desk,
 async BA): without reuse 0 of 2965 frames over 33 ms, worst gap 15 ms, ATE 6.12 cm; with stage A
 0 of 2965, worst gap 16 ms, ATE 4.74 ± 0.15 cm, throughput 122 → 119 FPS.
 
-fr3/structure_texture_far (BA + loops, one run): the same 6 loops with the same errors with and
-without stage A; ATE 5.25 → 6.08 cm.
+fr3/structure_texture_far (repeating texture, 5 runs, `--start 0..4`): the same 6 loops with
+the same errors with and without stage A, none wrong. Local BA 4.55 ± 0.39 → 1.13 ± 0.03 cm;
+BA + loops 5.29 ± 0.06 → 6.10 ± 0.05 cm (the imprecise loop edges now pull a more precise
+trajectory: failure analysis, section 12).
 
 ## Decision
 
