@@ -546,10 +546,6 @@ int main(int argc, char** argv) {
               << (map.points > 0 ? double(map.observations) / map.points : 0.0)
               << " per point), " << map.points_3plus << " seen by 3+ keyframes ("
               << (map.points > 0 ? 100.0 * map.points_3plus / map.points : 0.0) << "%)\n";
-    if (params.reuse_map_points) {
-        std::cout << "Map reuse: " << vo.reusedObservations() << " observations re-found, "
-                  << vo.droppedObservations() << " dropped after BA\n";
-    }
 
     return 0;
 }

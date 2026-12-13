@@ -29,8 +29,6 @@ CONFIGS = [
     ("pipeline (fr2, BA)", FR2, ["--ba", "--backend", "sync", "--pipeline"] + VOCAB),
     ("async BA (fr2)", FR2, ["--ba", "--backend", "async"] + VOCAB),
     ("pipeline + async BA (fr2)", FR2, ["--ba", "--backend", "async", "--pipeline"] + VOCAB),
-    ("pipeline + async BA + map reuse (fr2)", FR2,
-     ["--ba", "--backend", "async", "--pipeline", "--map-reuse"] + VOCAB),
     ("sequential (fr3 + mask)", FR3, MASK + VOCAB),
     ("realtime 30 FPS (fr3 + mask)", FR3, MASK + VOCAB + ["--realtime"]),
 ]

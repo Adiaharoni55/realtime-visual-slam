@@ -187,13 +187,10 @@ void VisualOdometry::setKeyframe(FrameFeatures&& features, const cv::Mat& depth,
             new_kf.map_point[new_kp] = m;
         }
 
-        // Map reuse A: re-find the local map's points in this keyframe, so its still-free
+        // Map reuse: re-find the local map's points in this keyframe, so its still-free
         // keypoints observe existing points instead of creating new ones. Only after a good
         // track (associations): after a failure the pose is just the last one.
-        if (params_.reuse_map_points && !associations.empty()) {
-            ScopedTimer timer(last_stats_.ms_local_map);
-            last_stats_.reused = reuseLocalMap(id, prev_id);
-        }
+        if (params_.reuse_map_points && !associations.empty()) reuseLocalMap(id, prev_id);
 
         // Create new points: every keypoint that's still unlinked and has a depth reading
         // becomes a new map point, placed in the world with this keyframe's pose.
@@ -553,11 +550,11 @@ void VisualOdometry::removeObservation(int m, int kf) {
     if (keyframes_[kf].map_point[kp] == m) keyframes_[kf].map_point[kp] = -1;
 }
 
-std::vector<LocalMapPoint> VisualOdometry::localMap(int center, int num_recent,
+std::vector<LocalMapPoint> VisualOdometry::localMap(int center,
                                                     const std::vector<int>& exclude) const {
     const std::vector<int> kfs =
-        selectLocalKeyframes(covisibility_, center, params_.local_map_covisible, num_recent,
-                             static_cast<int>(keyframes_.size()));
+        selectLocalKeyframes(covisibility_, center, params_.local_map_covisible,
+                             params_.local_map_recent, static_cast<int>(keyframes_.size()));
     std::vector<char> taken(map_points_.size(), 0);   // each point once
     for (int m : exclude) taken[m] = 1;
     std::vector<LocalMapPoint> points;
@@ -572,7 +569,7 @@ std::vector<LocalMapPoint> VisualOdometry::localMap(int center, int num_recent,
     return points;
 }
 
-int VisualOdometry::reuseLocalMap(int id, int center) {
+void VisualOdometry::reuseLocalMap(int id, int center) {
     Keyframe& kf = keyframes_[id];
     // Points already linked through the associations are left out (one observation per
     // keyframe), and so are keypoints that already have a point (no fusion).
@@ -584,7 +581,7 @@ int VisualOdometry::reuseLocalMap(int id, int center) {
             skip[k] = true;
         }
     }
-    const std::vector<LocalMapPoint> points = localMap(center, params_.local_map_recent, linked);
+    const std::vector<LocalMapPoint> points = localMap(center, linked);
     const std::vector<ProjectedPoint> projected =
         projectMapPoints(points, pose_, camera_, kf.depth.cols, kf.depth.rows);
     const std::vector<ProjectionMatch> matches = matchByProjection(
@@ -592,8 +589,6 @@ int VisualOdometry::reuseLocalMap(int id, int center) {
     for (const ProjectionMatch& match : matches) {
         addObservation(points[match.point].id, id, match.keypoint);
     }
-    reused_observations_ += static_cast<int>(matches.size());
-    return static_cast<int>(matches.size());
 }
 
 void VisualOdometry::dropBadObservations(const std::vector<int>& point_ids) {
@@ -611,7 +606,6 @@ void VisualOdometry::dropBadObservations(const std::vector<int>& point_ids) {
             }
         }
         for (int kf : drop) removeObservation(m, kf);
-        dropped_observations_ += static_cast<int>(drop.size());
     }
 }
 

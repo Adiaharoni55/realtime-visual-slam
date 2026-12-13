@@ -123,10 +123,6 @@ struct TrackStats {
     double ms_loop_verify = 0.0;                    // matching + PnP against the loop candidate
     double ms_ba = 0.0;                             // local bundle adjustment (async: only the
                                                     // snapshot and applying a result)
-    double ms_local_map = 0.0;                      // map reuse: local map, projection and
-                                                    // matching (0 when off)
-    int reused = 0;                                 // map reuse: observations added to existing
-                                                    // points (0 when off)
 
     // Local BA (async only; sync applies every result at once)
     int ba_applied_delay = -1;                      // a result was applied this frame: how many
@@ -230,9 +226,6 @@ public:
     double baSeconds() const { return ba_seconds_; }     // their total solve time (s)
     int baJobsDropped() const { return ba_jobs_dropped_; }   // async: replaced by a newer job
     int baDelayFrames() const { return ba_delay_frames_; }   // async: summed result delays (frames)
-    // Map reuse counters (0 when off)
-    int reusedObservations() const { return reused_observations_; }   // added by guided matching
-    int droppedObservations() const { return dropped_observations_; } // removed after BA (> max px)
     int keyframes() const { return graph_.numNodes(); }
     const TrackStats& lastStats() const { return last_stats_; }
     const FrameKeypoints& lastKeypoints() const { return last_keypoints_; }
@@ -288,8 +281,6 @@ private:
     int ba_jobs_dropped_ = 0;
     int ba_delay_frames_ = 0;
     CovisibilityGraph covisibility_;                // map reuse: shared points between keyframes
-    int reused_observations_ = 0;
-    int dropped_observations_ = 0;
 
     // Per-frame records
     TrackStats last_stats_;
@@ -320,11 +311,10 @@ private:
     void removeObservation(int m, int kf);
     // The local map of keyframe `center`: the points of selectLocalKeyframes, each once, none
     // of `exclude`, at most local_map_max_points.
-    std::vector<LocalMapPoint> localMap(int center, int num_recent,
-                                        const std::vector<int>& exclude = {}) const;
+    std::vector<LocalMapPoint> localMap(int center, const std::vector<int>& exclude) const;
     // Guided matching of the local map into the new keyframe id (center: the keyframe it was
-    // tracked from). Matched free keypoints become observations. Returns how many.
-    int reuseLocalMap(int id, int center);
+    // tracked from). Matched free keypoints become observations.
+    void reuseLocalMap(int id, int center);
     // After BA: drops observations of these points that BA couldn't fit (> max_reprojection_px),
     // never a point's creating observation.
     void dropBadObservations(const std::vector<int>& point_ids);
