@@ -1,6 +1,6 @@
 # Failure analysis
 
-Sections 1–5 cover the visual odometry, section 6 the backend, sections 7–9 loop closure and dynamic scenes, section 10 the occupancy map, and section 11 the difference between Linux and macOS.
+Sections 1–5 cover the visual odometry, section 6 the backend, sections 7–9 loop closure and dynamic scenes, section 10 the occupancy map, section 11 the difference between Linux and macOS, and section 12 the map-reuse stages that didn't help.
 
 Frame-to-keyframe RGB-D visual odometry: ORB features, PnP + RANSAC on depth-backprojected points, and a new keyframe after 0.05 m, 5° or fewer than 100 inliers. No backend optimization yet. Evaluated with [evo](https://github.com/MichaelGrupp/evo) (`--align`; RPE over 1-second windows, all pairs).
 
@@ -181,6 +181,23 @@ The Docker image (Linux, GCC) and the native macOS build (Clang) run the same co
 
 **What it means:** odometry, which only accumulates, differs most (fr1/room: 30.3 vs. 23.0 cm); loop closure pulls the platforms back together (9.27 vs. 9.26 cm). Neither platform is better: Linux is lower on fr2/desk and fr1/room, higher on fr1/desk. The conclusions hold on both: loop closure is the largest gain everywhere, and BA + loop closure is worse than loop closure alone on fr2/desk. A difference under ~0.7 cm between two single runs isn't a result.
 
+## 12. Map reuse: per-frame refinement and fusion after loops didn't help
+
+Map reuse has three stages (docs/map-reuse.md). Stage A (new keyframes re-find existing map points) was kept. Stages B and C were measured and stay off. ATE in cm, BA + loop closure, mean ± std over 5 runs (`--start 0..4`, `--ceres-threads 1`):
+
+| Sequence | Without reuse | A | B (+ refine every frame) | C (+ fuse after loops, full BA) |
+| --- | --- | --- | --- | --- |
+| fr1/xyz | 1.38 ± 0.01 | 1.40 ± 0.02 | 1.45 ± 0.10 | 1.34 ± 0.04 |
+| fr1/desk | 3.63 ± 0.01 | 2.97 ± 0.02 | 2.73 ± 0.18 | 2.31 ± 0.10 |
+| fr2/desk | 6.13 ± 0.03 | 5.77 ± 0.03 | 5.61 ± 0.16 | 7.49 ± 0.11 |
+| fr1/room | 9.34 ± 0.22 | 6.90 ± 0.02 | 9.49 ± 1.09 | 9.64 ± 2.33 |
+
+**B makes runs unstable.** It re-estimates every frame's pose by PnP against the local map. With BA only (no loops), the spread over 5 starts grows from 0.02 to 2.34 cm on fr1/desk and from 0.02 to 1.22 cm on fr1/room. The mean on fr1/room goes back from 21.7 (A) to 27.8 cm. A refined pose that is slightly off becomes the reference for the next keyframe, and its errors aren't averaged out the way BA averages them. It also amplifies Ceres's multithreading noise: with 4 threads two identical B runs differ, while A stays byte-identical.
+
+**C hurts fr2/desk.** The full BA after loop closure lowers rotation error (1.89° → 1.49°) but raises ATE from 5.61 to 7.49 cm. This is the same interaction as section 6: loop edges are imprecise, and a full BA with all fused points spreads their error over the whole map.
+
+**Cost of A.** Points are seen 1.8–2.5 times instead of 1.3–1.5 times, so each local BA has more observations and more fixed keyframes: ms per frame goes from 20–26 to 27–43, almost all of it local BA (fr2/desk: 4.6 → 11.5 ms). In the real-time configuration it still fits: fr2/desk, pipeline + async BA, 0 frames over 33 ms (worst gap 16 ms).
+
 ## Next steps
 
 | Problem | Fix | Status |
@@ -190,7 +207,9 @@ The Docker image (Linux, GCC) and the native macOS build (Clang) run the same co
 | False loops from repeating texture pass PnP verification (section 7) | consistency check against odometry | Done (v0.3) |
 | Moving objects (section 9) | segmentation masks for people | Done (v0.3): more correct loops, lower RPE on walking; ATE not reliably better |
 | Single runs can mislead (sections 9 and 11) | report mean ± std over 5 runs | Done (v0.3) |
-| BA and loop closure interact; imprecise loops hurt (sections 6 and 8) | weight edges by their uncertainty; global BA after loop closure with merged map points | Planned |
+| BA and loop closure interact; imprecise loops hurt (sections 6 and 8) | weight edges by their uncertainty | Planned |
+| Points seen by too few keyframes | map reuse: re-find local-map points at new keyframes (section 12) | Done (v1.1) |
+| Merged map points + full BA after loops; per-frame refinement on the local map (section 12) | tried behind `--map-reuse-stage C` / `B`: worse on fr2/desk / unstable | Tried, off |
 | Failures while facing the ceiling: too little valid depth (section 9) | keep the motion through failed frames instead of losing it | Planned |
 | Bad regions at depth edges (section 9) | test the hypothesis: mask the patch by hand vs. random patches | Planned |
 | Desk chosen as the floor; desks erased by rays; one-frame labels (section 10) | slab per plane, more RANSAC tries; one update per cell per frame; one vote per cell per frame | Done (v0.4) |

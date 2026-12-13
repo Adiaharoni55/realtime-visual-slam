@@ -35,7 +35,7 @@ void printUsage(const char* program) {
               << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>] [--viz-light]"
               << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]"
               << " [--pipeline] [--queue-size <n>] [--max-frames <n>] [--realtime]"
-              << " [--map-reuse] [--map-reuse-stage A|B|C] [--out <dir>]\n";
+              << " [--map-reuse | --no-map-reuse] [--map-reuse-stage A|B|C] [--out <dir>]\n";
 }
 
 // One frame on its way through the stages: load -> segment -> track. In --pipeline mode the
@@ -83,8 +83,10 @@ int main(int argc, char** argv) {
                               // replaces the one waiting there (drop oldest). Implies --pipeline.
     bool async_ba = false;    // --backend async: local BA on a back-end thread (with --ba);
                               // sync (default): inside track(), which waits for it
-    // --map-reuse: track against the local map (all stages); --map-reuse-stage A|B|C: only up
-    // to that stage (A: observations, B: + pose refinement, C: + fusion and full BA at the end).
+    // --map-reuse: stage A (new keyframes re-find local-map points: more observations per
+    // point); --no-map-reuse: off. --map-reuse-stage A|B|C: experiments, up to that stage
+    // (B: + per-frame pose refinement, C: + fusion and full BA after loops; both measured worse,
+    // see docs/map-reuse.md).
     char map_reuse_stage = 0;  // 0 = off
     std::string out_dir = "output";   // --out: where the trajectories and CSVs go
     for (int i = 1; i < argc; ++i) {
@@ -146,7 +148,9 @@ int main(int argc, char** argv) {
             }
             async_ba = mode == "async";
         } else if (arg == "--map-reuse") {
-            map_reuse_stage = 'C';
+            map_reuse_stage = 'A';
+        } else if (arg == "--no-map-reuse") {
+            map_reuse_stage = 0;
         } else if (arg == "--map-reuse-stage" || arg == "--out") {
             if (i + 1 >= argc) {   // no value after the flag
                 printUsage(argv[0]);
