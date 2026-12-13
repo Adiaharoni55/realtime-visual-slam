@@ -43,10 +43,15 @@ rm groundtruth.tum                                # evo also saves the reference
 ./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
     --segment models/deeplabv3_mobilenet.onnx --compare-poses output/trajectory_aligned.tum \
     --grid output/map.png --out output/room_cloud.ply
-# The README's map image: labels, walls and an A* path for a 0.14 m robot
+# The README's map image, from SLAM's own poses (the raw trajectory, not the aligned one):
+# labels, walls and an A* path for a 0.14 m robot; --straighten turns it so the walls run
+# along x and y. Start and goal are floor coordinates on this map.
+cp output/trajectory.txt output/trajectory_fr1_room.txt
 ./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
-    --segment models/deeplabv3_mobilenet.onnx --grid output/map_gt.png \
-    --robot-radius 0.14 --path -1.05 0.63 1.4 -0.7 --grid-scale 5 --out output/room_cloud.ply
+    --poses output/trajectory_fr1_room.txt --segment models/deeplabv3_mobilenet.onnx \
+    --grid output/map_slam.png --straighten --robot-radius 0.14 --path 2.6 0.1 -0.2 2.6 \
+    --grid-scale 5 --out output/room_cloud_slam.ply
+cp output/map_slam_path.png docs/images/fr1_room_map.png
 ```
 
 ## Rerun recordings
@@ -57,18 +62,23 @@ Configure with `-DRTVM_WITH_RERUN=ON`; viewer: `pip install rerun-sdk==0.44.0` (
 cmake --preset release -DRTVM_WITH_RERUN=ON && cmake --build --preset release
 ./build/release/rtvm_run_vo data/rgbd_dataset_freiburg1_xyz configs/tum_fr1.yaml --vocab models/orb_vocab.bin --viz   # live
 
-# The dense desk behind the SLAM view, from the motion-capture poses
+# The dense desk behind the SLAM view, from SLAM's own poses, placed where the viewer draws
+# the path (anchored at the first frame with a ground-truth pose, as the viewer does)
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml --ba \
+    --vocab models/orb_vocab.bin --out output/fr2_desk
+python scripts/anchor_trajectory.py output/fr2_desk/trajectory.txt \
+    data/rgbd_dataset_freiburg2_desk/groundtruth.txt output/fr2_desk/trajectory_anchored.txt
 ./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml \
-    --every 30 --out output/cloud_fr2_desk.ply
+    --poses output/fr2_desk/trajectory_anchored.txt --every 30 --out output/cloud_fr2_desk.ply
 ./build/release/rtvm_run_vo data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml --ba \
     --vocab models/orb_vocab.bin --viz-light --cloud output/cloud_fr2_desk.ply --rrd output/fr2_desk.rrd
 ./build/release/rtvm_run_vo data/rgbd_dataset_freiburg3_walking_xyz configs/tum_fr3.yaml \
     --vocab models/orb_vocab.bin --mask models/deeplabv3_mobilenet.onnx --viz-light --rrd output/fr3_walking.rrd
 # The room map (same command as the map image, plus --rrd)
 ./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
-    --segment models/deeplabv3_mobilenet.onnx --grid output/map_gt.png \
-    --robot-radius 0.14 --path -1.05 0.63 1.4 -0.7 --grid-scale 5 --out output/room_cloud.ply \
-    --rrd output/fr1_room_map.rrd
+    --poses output/trajectory_fr1_room.txt --segment models/deeplabv3_mobilenet.onnx \
+    --grid output/map_slam.png --straighten --robot-radius 0.14 --path 2.6 0.1 -0.2 2.6 \
+    --grid-scale 5 --out output/room_cloud_slam.ply --rrd output/fr1_room_map.rrd
 
 # Layouts merged into the files, then compacted
 python scripts/make_blueprint.py           # writes output/blueprints/{slam,map}.rbl

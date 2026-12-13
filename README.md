@@ -14,7 +14,7 @@ https://github.com/user-attachments/assets/34d6c002-582b-4097-b41e-c2e86d133bc8
 
 **Open the recordings in your browser** (Rerun web viewer, nothing to install):
 
-- [fr2/desk: tracking and the loop-closure snap](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr2_desk.rrd) (40 MB)
+- [fr2/desk: tracking and the loop-closure snap](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr2_desk.rrd) (43 MB)
 - [fr3/walking_xyz: people masked out, and where tracking fails](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr3_walking.rrd) (14 MB)
 - [fr1/room: the occupancy map with labels, walls, heights and an A\* path](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr1_room_map.rrd) (9 MB)
 
@@ -184,15 +184,15 @@ Masking doubles the number of correct loops and slightly lowers RPE on walking_x
 
 ### Occupancy map
 
-TUM fr1/room, every 10th frame, 5 cm cells.
+TUM fr1/room, every 10th frame, 5 cm cells, built from SLAM's own poses (BA + loop closure) and turned so the walls run along the image axes.
 
-![fr1/room: labeled occupancy map with walls (teal) and an A* path (green) for a 0.14 m robot. The magenta ring marks the narrowest point: unseen floor.](docs/images/fr1_room_map.png)
+![fr1/room: labeled occupancy map with walls (teal) and an A* path (green) for a 0.14 m robot. The magenta ring marks the narrowest point, 0.141 m from an obstacle.](docs/images/fr1_room_map.png)
 
 *Free floor white, obstacles black, unknown gray; chairs red, monitors amber, the plant green; light orange: free floor too close to an obstacle for the robot. Teal: walls; green: an A\* path for a 0.14 m robot; magenta ring: the narrowest point.*
 
 The floor is found by sequential RANSAC (the lowest large horizontal plane, so a desk with more points doesn't win). Every depth point updates a log-odds grid: free along its ray, occupied where it hits something 0.10–1.80 m above the floor. Walls are lines fitted to the faces of tall cells and snapped to the room's right angles; A\* plans with obstacles inflated by the robot's radius. Each occupied cell gets one furniture vote per frame from the segmentation model.
 
-**SLAM map vs. reference map** (the same code run on the motion-capture poses, so this measures what SLAM's pose errors do to the map):
+**SLAM map vs. reference map** (the same code run on the motion-capture poses, so this measures what SLAM's pose errors do to the map; for this comparison only, the SLAM poses are first aligned to the ground truth with evo):
 
 | Measure | Without map-point reuse | With it (default) |
 | --- | --- | --- |

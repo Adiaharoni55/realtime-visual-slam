@@ -17,6 +17,8 @@
 //          meters, for a round robot of --robot-radius meters (default 0.2); without --path,
 //          from the first camera position to the free cell farthest from it. <grid>_path.png
 //          shows the labels, walls and path.
+// --straighten: with --grid, turn the map about the floor normal so the room's walls run along
+//          x and y (found on a first pass over the map itself; no ground truth needed).
 // --grid-scale: pixels per cell in the walls / path images (default 4).
 // --rrd:   with --grid, also save the map as a Rerun recording (needs RTVM_WITH_RERUN): the
 //          cloud, the label map on the floor, heights, walls, the path, and the 2D map.
@@ -120,7 +122,7 @@ void printUsage(const char* program) {
               << " [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]"
               << " [--segment <model.onnx>] [--label-examples <folder>]"
               << " [--compare-poses <file>] [--path x0 y0 x1 y1] [--robot-radius r]"
-              << " [--grid-scale N] [--rrd <file.rrd>]\n";
+              << " [--straighten] [--grid-scale N] [--rrd <file.rrd>]\n";
 }
 
 // Fits the floor to the points and prints the plane, or nothing if no floor is found.
@@ -215,6 +217,36 @@ rtvm::OccupancyGrid buildOccupancyGrid(const std::vector<Eigen::Vector3d>& point
     rtvm::OccupancyGrid grid = rtvm::OccupancyGrid::covering(all);
     integrateFrames(grid, floor_points, classes, frame_starts, floor_cameras);
     return grid;
+}
+
+// --straighten: turns the floor frame about its z axis by the smallest angle that puts the
+// room's walls along x and y. The walls come from a map built in the current frame; walls
+// refitted on the turned grid can come out a few degrees off, so this repeats (at most 3
+// passes) until they're within 1 degree.
+Eigen::Isometry3d straightenFloorFrame(const std::vector<Eigen::Vector3d>& points,
+                                       const std::vector<std::uint8_t>& classes,
+                                       const std::vector<std::size_t>& frame_starts,
+                                       const std::vector<Eigen::Vector3d>& cameras,
+                                       Eigen::Isometry3d world_to_floor) {
+    double total_deg = 0.0;
+    for (int pass = 0; pass < 3; ++pass) {
+        const rtvm::OccupancyGrid grid =
+            buildOccupancyGrid(points, classes, frame_starts, cameras, world_to_floor);
+        const rtvm::WallParams params;
+        const auto [walls, other] = rtvm::splitManhattan(rtvm::extractWalls(
+            rtvm::wallCandidates(grid, params.min_height, params.boundary_only), params));
+        if (walls.empty()) break;
+        const double axis = std::fmod(walls.front().angle_deg, 90.0);   // as "Room axes"
+        const double turn_deg = axis > 45.0 ? 90.0 - axis : -axis;
+        if (std::abs(turn_deg) < 1.0) break;
+        world_to_floor = Eigen::Isometry3d(Eigen::AngleAxisd(turn_deg * EIGEN_PI / 180.0,
+                                                             Eigen::Vector3d::UnitZ())) *
+                         world_to_floor;
+        total_deg += turn_deg;
+    }
+    std::cout << std::fixed << std::setprecision(1) << "Straighten: map turned by " << total_deg
+              << " deg\n";
+    return world_to_floor;
 }
 
 // Builds the reference map and a second map from other poses of the same frames and pixels,
@@ -841,6 +873,7 @@ int main(int argc, char** argv) {
     int step = 8;              // use every N-th pixel in both directions
     double max_depth = 4.0;    // meters; Kinect depth gets noisy beyond this
     bool floor = false;        // also fit the floor and print a height histogram
+    bool straighten = false;   // turn the map so the walls run along x and y
     std::filesystem::path grid_path;   // empty = no occupancy grid
     std::string model_path;            // empty = no segmentation
     std::filesystem::path examples_dir;   // empty = no label examples
@@ -876,6 +909,7 @@ int main(int argc, char** argv) {
         else if (arg == "--step") step = std::stoi(argv[++i]);
         else if (arg == "--max-depth") max_depth = std::stod(argv[++i]);
         else if (arg == "--floor") floor = true;
+        else if (arg == "--straighten") straighten = true;
         else if (arg == "--grid") grid_path = argv[++i];
         else if (arg == "--segment") model_path = argv[++i];
         else if (arg == "--label-examples") examples_dir = argv[++i];
@@ -1074,7 +1108,11 @@ int main(int argc, char** argv) {
         if (!plane) return 1;
         if (floor) printHeightHistogram(positions, *plane);
         if (!grid_path.empty()) {
-            const Eigen::Isometry3d world_to_floor = rtvm::floorFrame(*plane);
+            Eigen::Isometry3d world_to_floor = rtvm::floorFrame(*plane);
+            if (straighten) {
+                world_to_floor = straightenFloorFrame(positions, classes, frame_starts, cameras,
+                                                      world_to_floor);
+            }
             std::optional<rtvm::OccupancyGrid> built;
             if (compare_path.empty()) {
                 built = buildOccupancyGrid(positions, classes, frame_starts, cameras,

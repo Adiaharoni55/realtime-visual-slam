@@ -19,8 +19,9 @@ A handheld camera circles a desk (TUM fr2/desk, 2,965 frames).
 
 - **3D scene:** the estimated camera path (blue) against motion-capture ground truth (gray),
   keyframes (orange arrows), and the sparse map points they triangulated. The dense desk
-  behind them is a point cloud from the motion-capture poses and the depth images: the real
-  scene, for orientation, not SLAM's output.
+  behind them is built from the depth images and SLAM's final poses (after loop closure),
+  placed where the viewer draws the path; before the snap, the drifting path pulls away
+  from it.
 - **Camera:** ORB features, green = agree with the estimated pose, red = rejected match,
   gray = unmatched.
 - **Plots:** inliers per frame, position error, processing time per frame.
@@ -42,12 +43,13 @@ Two people walk in front of a desk (TUM fr3/walking_xyz).
 
 ## fr1_room_map.rrd: the room map
 
-A static map of TUM fr1/room, built from the depth images (5 cm cells).
+A static map of TUM fr1/room, built from the depth images and SLAM's own poses (5 cm cells),
+turned so the walls run along the axes.
 
 - **3D:** the floor the camera saw; obstacles as boxes up to their height (capped at 1.2 m),
   colored by furniture label (red: chairs, green: plant); walls (teal); an A* path (green)
   for a round robot of 14 cm radius; light orange floor is too close to obstacles for it.
-- **Magenta ring:** the narrowest point of the route. A wider robot can't pass, and what
-  blocks it is unseen floor.
+- **Magenta ring:** the narrowest point of the route, 0.141 m from an obstacle. A wider
+  robot can't pass.
 - **2D:** the same map from above.
 - Turn on `world/cloud` (eye icon) to compare with the raw point cloud.
