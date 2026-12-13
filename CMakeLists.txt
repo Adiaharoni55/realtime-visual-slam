@@ -113,6 +113,7 @@ add_library(rtvm_core
     src/features.cpp
     src/motion.cpp
     src/visual_odometry.cpp
+    src/local_map.cpp
     src/pose_graph.cpp
     src/loop_detector.cpp
     src/vocabulary.cpp
