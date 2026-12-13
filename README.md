@@ -14,8 +14,8 @@ https://github.com/user-attachments/assets/34d6c002-582b-4097-b41e-c2e86d133bc8
 
 **Open the recordings in your browser** (Rerun web viewer, nothing to install):
 
-- [fr2/desk: tracking and the loop-closure snap](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr2_desk.rrd) (43 MB)
-- [fr3/walking_xyz: people masked out, and where tracking fails](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr3_walking.rrd) (16 MB)
+- [fr2/desk: tracking and the loop-closure snap](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr2_desk.rrd) (26 MB)
+- [fr3/walking_xyz: people masked out, and where tracking fails](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr3_walking.rrd) (14 MB)
 - [fr1/room: the occupancy map with labels, walls, heights and an A\* path](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr1_room_map.rrd) (9 MB)
 
 What to look at in each: [tour of the recordings](docs/tour.md).
@@ -210,11 +210,11 @@ With the Rerun build, any run can be watched live or saved as a recording. The t
 
 | Recording | Frames | What it shows |
 | --- | --- | --- |
-| [fr2/desk](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr2_desk.rrd) | 2,965 | tracking, the sparse map over the dense desk, and the loop-closure snap |
+| [fr2/desk](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr2_desk.rrd) | 2,965 | tracking, the dense map growing keyframe by keyframe, and the loop-closure snap |
 | [fr3/walking_xyz](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr3_walking.rrd) | 827 | people masked out; tracking fails in frames 150–400 while the camera faces the ceiling |
 | [fr1/room (map)](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr1_room_map.rrd) | 137 used | labels, heights, walls, an A\* path and the narrowest point |
 
-At each loop closure, a copy of the pose graph is optimized and the correction is animated; tracking itself is unchanged (identical trajectories with and without the viewer). Logging takes under 1 ms per frame: the live viewer runs at 82 FPS on fr2/desk with every thread on. Published recordings are compacted from 288 to 40 MB (fr2/desk), mainly by logging images every 4th frame at half size. What to look for in each: [tour of the recordings](docs/tour.md).
+The dense map grows live: each keyframe adds a patch of its depth image (every 16th pixel, people masked out), placed by its SLAM pose, and the patch moves whenever BA or a loop closure moves the keyframe. At each loop closure, a copy of the pose graph is optimized and the correction is animated; tracking itself is unchanged (identical trajectories with and without the viewer). Logging takes under 1 ms per frame: the live viewer runs at 82 FPS on fr2/desk with every thread on. Published recordings are compacted from 288 to 26 MB (fr2/desk), mainly by logging images every 4th frame at half size. What to look for in each: [tour of the recordings](docs/tour.md).
 
 ### Real-time performance
 

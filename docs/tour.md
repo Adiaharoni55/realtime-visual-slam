@@ -20,16 +20,17 @@ A handheld camera circles a desk (TUM fr2/desk, 2,965 frames).
 - **3D scene:** shown in SLAM's own frame (the first camera, turned Z up). The estimated
   camera path (blue) against motion-capture ground truth (gray, moved into SLAM's frame at the
   first frame, for comparison only),
-  keyframes (orange arrows), and the sparse map points they triangulated. The dense desk
-  behind them is built from the depth images and SLAM's final poses (after loop closure);
-  before the snap, the drifting path pulls away from it.
+  keyframes (orange arrows), and the dense map: each new keyframe adds a colored patch from
+  its depth image, placed by its SLAM pose. When BA or a loop closure moves a keyframe, its
+  patch moves with it.
 - **Camera:** ORB features, green = agree with the estimated pose, red = rejected match,
   gray = unmatched.
 - **Plots:** inliers per frame, position error, processing time per frame.
 - **Look at playback ~2550–2700.** The camera returns to its start, a loop closure is found
   (yellow line) and the pose graph is optimized: the path slides onto the ground truth, and
   the error drops from about 16 cm to 1.5 cm. The faded blue line is the path before the
-  correction.
+  correction. Watch the desk: before the snap its edges are doubled (the drifted patches
+  don't line up with the first ones); during the snap they slide together.
 - The straight gray segment on the right is a gap in the motion-capture data, not the
   camera's path.
 
@@ -37,7 +38,8 @@ A handheld camera circles a desk (TUM fr2/desk, 2,965 frames).
 
 Two people walk in front of a desk (TUM fr3/walking_xyz).
 
-- **Magenta:** people found by the segmentation network; no features are taken there.
+- **Magenta:** people found by the segmentation network; no features and no dense-map
+  points are taken there, so the people leave no trails in the 3D scene.
 - **Look at frames 150–400.** When people fill most of the view, too few static features
   remain: inliers drop, frames fail (see the events log), and the error jumps. A documented
   limit; see the [failure analysis](failure-analysis.md).

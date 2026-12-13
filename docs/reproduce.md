@@ -62,14 +62,10 @@ Configure with `-DRTVM_WITH_RERUN=ON`; viewer: `pip install rerun-sdk==0.44.0` (
 cmake --preset release -DRTVM_WITH_RERUN=ON && cmake --build --preset release
 ./build/release/rtvm_run_vo data/rgbd_dataset_freiburg1_xyz configs/tum_fr1.yaml --vocab models/orb_vocab.bin --viz   # live
 
-# The dense desk behind the SLAM view, from SLAM's own poses (the viewer shows SLAM's frame;
-# ground truth is only moved in as the gray comparison path)
+# The recordings: the dense map grows from SLAM's keyframes (ground truth is only the gray
+# comparison path)
 ./build/release/rtvm_run_vo data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml --ba \
-    --vocab models/orb_vocab.bin --out output/fr2_desk
-./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml \
-    --poses output/fr2_desk/trajectory.txt --every 30 --out output/cloud_fr2_desk.ply
-./build/release/rtvm_run_vo data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml --ba \
-    --vocab models/orb_vocab.bin --viz-light --cloud output/cloud_fr2_desk.ply --rrd output/fr2_desk.rrd
+    --vocab models/orb_vocab.bin --viz-light --rrd output/fr2_desk.rrd
 ./build/release/rtvm_run_vo data/rgbd_dataset_freiburg3_walking_xyz configs/tum_fr3.yaml \
     --vocab models/orb_vocab.bin --mask models/deeplabv3_mobilenet.onnx --viz-light --rrd output/fr3_walking.rrd
 # The room map (same command as the map image, plus --rrd)

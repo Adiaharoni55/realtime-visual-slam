@@ -33,4 +33,22 @@ Pose followKeyframe(const Pose& kf_old, const Pose& kf_new, const Pose& cur_old)
     return kf_new * relativePose(kf_old, cur_old);
 }
 
+std::vector<int> movedPoses(const std::vector<Pose>& shown, const std::vector<Pose>& now,
+                            double max_translation, double max_rotation_deg) {
+    const double max_angle = max_rotation_deg * EIGEN_PI / 180.0;
+    std::vector<int> moved;
+    for (std::size_t i = 0; i < now.size(); ++i) {
+        if (i >= shown.size()) {
+            moved.push_back(static_cast<int>(i));
+            continue;
+        }
+        const Pose change = shown[i].inverse() * now[i];
+        if (change.translation().norm() > max_translation ||
+            Eigen::AngleAxisd(change.rotation()).angle() > max_angle) {
+            moved.push_back(static_cast<int>(i));
+        }
+    }
+    return moved;
+}
+
 }  // namespace rtvm

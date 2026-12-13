@@ -43,6 +43,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "rtvm/camera.hpp"
+#include "rtvm/dense.hpp"
 #include "rtvm/mapping.hpp"
 #include "rtvm/motion.hpp"
 #include "rtvm/planning.hpp"
@@ -71,32 +72,6 @@ struct FrameInfo {
     double timestamp;
     cv::Mat classes;            // the segmenter's class map, before the person mask is dilated
 };
-
-// One sampled pixel: where to read depth and color (raw), and where it really points (undistorted).
-struct SamplePixel {
-    int u, v;                     // raw pixel: TUM depth is aligned with the raw RGB image
-    Eigen::Vector2d undistorted;  // the same pixel as a perfect pinhole camera would see it
-};
-
-// Every step-th pixel of a width x height image, undistorted once. The lens is the same for
-// every frame, so this grid is reused instead of undistorting each frame again.
-std::vector<SamplePixel> samplePixels(const rtvm::PinholeCamera& camera, int width, int height,
-                                      int step) {
-    std::vector<cv::Point2f> raw;
-    for (int v = 0; v < height; v += step) {
-        for (int u = 0; u < width; u += step) {
-            raw.emplace_back(static_cast<float>(u), static_cast<float>(v));
-        }
-    }
-    const std::vector<Eigen::Vector2d> undistorted = rtvm::undistortPixels(raw, camera);
-
-    std::vector<SamplePixel> samples;
-    samples.reserve(raw.size());
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-        samples.push_back({static_cast<int>(raw[i].x), static_cast<int>(raw[i].y), undistorted[i]});
-    }
-    return samples;
-}
 
 // The pose closest in time to t, or nothing if none is within max_diff seconds.
 // poses must be sorted by timestamp (trajectory files are).
@@ -973,7 +948,7 @@ int main(int argc, char** argv) {
     long person_points = 0;
 
     std::vector<FrameInfo> frame_infos;   // only filled for --label-examples
-    std::vector<SamplePixel> samples;   // built from the first image (all have the same size)
+    std::optional<rtvm::DepthBackprojector> backproject;   // from the first image's size
     std::vector<ColoredPoint> points;
     Eigen::Vector3d up_sum = Eigen::Vector3d::Zero();   // sum of the cameras' up in the world
     std::vector<Eigen::Vector3d> cameras;       // each used frame's camera position (world)
@@ -1015,7 +990,7 @@ int main(int argc, char** argv) {
             ++missing_depth;
             continue;
         }
-        if (samples.empty()) samples = samplePixels(camera, depth.cols, depth.rows, step);
+        if (!backproject) backproject.emplace(camera, depth.cols, depth.rows, step);
 
         // Class map: every pixel's VOC class, with person spread over the dilated person mask.
         // TUM depth is registered to RGB, so the depth pixel (u, v) has the class at (u, v).
@@ -1034,17 +1009,11 @@ int main(int argc, char** argv) {
             classes.setTo(rtvm::voc::kPerson, person);
         }
 
-        for (const SamplePixel& s : samples) {
-            const std::uint16_t raw = depth.at<std::uint16_t>(s.v, s.u);
-            if (raw == 0) continue;   // no depth reading
-            const double z = raw / 5000.0;   // TUM: 5000 units = 1 m
-            if (z > max_depth) continue;
-            const Eigen::Vector3d in_camera = camera.backproject(s.undistorted, z);
-            const std::uint8_t voc_class = classes.at<std::uint8_t>(s.v, s.u);
+        for (const rtvm::DensePoint& p : (*backproject)(depth, color, max_depth)) {
+            const std::uint8_t voc_class = classes.at<std::uint8_t>(p.v, p.u);
             if (voc_class == rtvm::voc::kPerson) ++person_points;
-            points.push_back({*pose * in_camera, color.at<cv::Vec3b>(s.v, s.u), voc_class,
-                              static_cast<std::uint16_t>(s.u), static_cast<std::uint16_t>(s.v)});
-            if (compare_pose) compare_positions.push_back(*compare_pose * in_camera);
+            points.push_back({*pose * p.position, p.bgr, voc_class, p.u, p.v});
+            if (compare_pose) compare_positions.push_back(*compare_pose * p.position);
         }
         up_sum += pose->rotation() * Eigen::Vector3d(0.0, -1.0, 0.0);   // camera y points down
         cameras.push_back(pose->translation());

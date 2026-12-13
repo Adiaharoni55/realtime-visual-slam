@@ -27,9 +27,21 @@ struct VizSettings {
     double map_snap_min_move = 0.0;   // at a snap, re-log the map only if keyframes move this
                                       // far (meters); smaller corrections move only keyframes
     int animation_map_every = 1;      // during a snap animation, the map every N-th step
+    int dense_step = 8;               // dense map: every N-th depth pixel of each keyframe
+    bool sparse_map = false;          // also log SLAM's sparse map points (what it tracks with)
 
     static VizSettings full() { return {}; }
-    static VizSettings light() { return {4, 0.5, 70, 20, 0.05, 2}; }
+    static VizSettings light() {
+        VizSettings s;
+        s.image_every = 4;
+        s.image_scale = 0.5;
+        s.jpeg_quality = 70;
+        s.map_every_keyframes = 20;
+        s.map_snap_min_move = 0.05;
+        s.animation_map_every = 2;
+        s.dense_step = 16;
+        return s;
+    }
 };
 
 // Logs the SLAM state to the Rerun viewer, frame by frame. Rerun stays inside the .cpp, so
@@ -44,10 +56,11 @@ struct VizSettings {
 //   world/trajectory/<k>   estimated camera path (blue), in segments, corrected at each loop
 //   world/trajectory_before  the path before the last correction (faded blue)
 //   world/keyframes        keyframe positions (points) and viewing directions (arrows)
-//   world/map              3D map points, colored by the pixel that first saw them
+//   world/map              sparse map points (optional), colored by the pixel that first saw them
+//   world/dense/kf_<k>     keyframe k's pose: moves its dense patch when BA or a loop moves it
+//     .../points           keyframe k's depth image as colored points, in its camera frame
 //   world/loops            accepted loop closures: a yellow line between the two keyframes
 //   world/ground_truth     true camera path (gray), logged once
-//   world/cloud            colored point cloud of the scene (optional), logged once
 //   plots/<name>           one value per frame, as a time series (e.g. plots/inliers)
 //   events                 text log: keyframes, loops, tracking failures
 class Visualizer {
@@ -83,10 +96,12 @@ public:
     // The true path, as a gray line. Static: shown at every time, log it once.
     void logGroundTruth(const std::vector<Eigen::Vector3d>& positions);
 
-    // A colored point cloud in world coordinates (e.g. from rtvm_export_cloud), under
-    // world/cloud. Static, like the ground truth: a fixed backdrop for the camera.
-    void logCloud(const std::vector<Eigen::Vector3f>& points,
-                  const std::vector<std::array<std::uint8_t, 3>>& colors);
+    // Keyframe k's dense patch: points in its camera frame, logged once (they never change).
+    void logDensePatch(int k, const std::vector<Eigen::Vector3f>& points,
+                       const std::vector<std::array<std::uint8_t, 3>>& colors);
+
+    // Where keyframe k's patch is shown: its pose in the world. Re-log it when the keyframe moves.
+    void logDensePose(int k, const Pose& T_wk);
 
     // The uncorrected path, faded, next to the corrected one ("before" and "after").
     void logTrajectoryBefore(const std::vector<Eigen::Vector3d>& positions);

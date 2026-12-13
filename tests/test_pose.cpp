@@ -85,3 +85,17 @@ TEST(PoseTest, FollowKeyframeIsExactWhenTheFrameIsTheKeyframe) {
     const rtvm::Pose kf_new = rtvm::poseFromTum(1.1, 2.0, 3.0, 0.1, 0.2, 0.3, 0.9);
     EXPECT_EQ(rtvm::followKeyframe(kf_old, kf_new, kf_old).matrix(), kf_new.matrix());
 }
+
+TEST(PoseTest, MovedPosesFindsOnlyChangesAboveTheThresholds) {
+    const rtvm::Pose a = rtvm::Pose::Identity();
+    rtvm::Pose shifted = a;
+    shifted.translation() = Eigen::Vector3d(0.0005, 0.0, 0.0);   // 0.5 mm: below 1 mm
+    rtvm::Pose moved = a;
+    moved.translation() = Eigen::Vector3d(0.0, 0.002, 0.0);      // 2 mm
+    rtvm::Pose turned = a;
+    turned.linear() = Eigen::AngleAxisd(0.2 * EIGEN_PI / 180.0, Eigen::Vector3d::UnitZ())
+                          .toRotationMatrix();                   // 0.2 degrees
+    const std::vector<rtvm::Pose> shown = {a, a, a, a};
+    const std::vector<rtvm::Pose> now = {a, shifted, moved, turned, a};   // the last: new
+    EXPECT_EQ(rtvm::movedPoses(shown, now, 0.001, 0.1), (std::vector<int>{2, 3, 4}));
+}

@@ -6,7 +6,6 @@
 #include <iostream>
 #include <utility>
 
-#include "ply_reader.hpp"
 
 namespace rtvm {
 
@@ -17,6 +16,12 @@ namespace {
 // moves points by millimeters in between, and the whole map each time is big: fr2/desk
 // ~70,000 points).
 constexpr int kMapMinObservations = 2;
+
+// Dense patches: depth beyond this (meters) is left out (noisy), as in export_cloud. A patch
+// is re-logged when its keyframe is shown more than 1 mm or 0.1 degrees from where it was.
+constexpr double kDenseMaxDepth = 4.0;
+constexpr double kDenseMinMove = 0.001;
+constexpr double kDenseMinTurnDeg = 0.1;
 
 // A correction that moves keyframes by at least this much (meters) is animated over this many
 // playback ticks (about 2/3 s at 30 FPS), so the viewer shows the path sliding into place.
@@ -59,9 +64,8 @@ std::array<std::uint8_t, 3> colorAt(const cv::Mat& bgr, const cv::Point2f& pixel
 }  // namespace
 
 LiveView::LiveView(const PinholeCamera& camera, const std::string& rrd_path,
-                   const std::vector<Frame>& frames, const std::string& cloud_path,
-                   const VizSettings& settings)
-    : settings_(settings), viz_(camera, rrd_path, settings) {
+                   const std::vector<Frame>& frames, const VizSettings& settings)
+    : settings_(settings), viz_(camera, rrd_path, settings), camera_(camera) {
     Eigen::Matrix3d R;   // columns: where the camera's x, y, z axes point in the world
     R << 1, 0,  0,
          0, 0,  1,
@@ -69,13 +73,6 @@ LiveView::LiveView(const PinholeCamera& camera, const std::string& rrd_path,
     T_world_vo_.linear() = R;
     for (const Frame& f : frames) {
         if (f.ground_truth) truth_.push_back(f.ground_truth->translation());
-    }
-    if (!cloud_path.empty()) {
-        ColoredCloud cloud = readPly(cloud_path);
-        const Eigen::Isometry3f to_world = T_world_vo_.cast<float>();
-        for (Eigen::Vector3f& p : cloud.points) p = to_world * p;
-        viz_.logCloud(cloud.points, cloud.colors);
-        std::cout << "Cloud: " << cloud.points.size() << " points from " << cloud_path << '\n';
     }
     raw_path_.reserve(frames.size());
     shown_path_.reserve(frames.size());
@@ -91,18 +88,18 @@ Pose LiveView::shownKeyframe(const PoseGraph& graph, int k) const {
 }
 
 void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
-                        const cv::Mat& person_mask, const Pose& pose, const VisualOdometry& vo,
-                        double frame_ms) {
+                        const cv::Mat& depth, const cv::Mat& person_mask, const Pose& pose,
+                        const VisualOdometry& vo, double frame_ms) {
     ScopedTimer timer(seconds_);
     const TrackStats& s = vo.lastStats();
     ++tracked_;
 
-    // Bookkeeping: every keyframe needs a correction, every new map
-    // point its color (new points are created by the newest keyframe: this frame).
+    // Bookkeeping: every keyframe needs a correction, every new sparse map point its color
+    // (new points are created by the newest keyframe: this frame).
     while (static_cast<int>(correction_.size()) < vo.keyframes()) {
         correction_.push_back(live_correction_);
     }
-    if (s.new_keyframe) {
+    if (s.new_keyframe && settings_.sparse_map) {
         const std::vector<MapPointView> map = vo.mapPoints();
         for (std::size_t id = map_colors_.size(); id < map.size(); ++id) {
             map_colors_.push_back(colorAt(color, map[id].first_pixel));
@@ -120,6 +117,7 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
 
     viz_.setFrame(index, frame.timestamp);
     viz_.setStep(step_++);
+    if (s.new_keyframe) logDensePatch(vo.keyframes() - 1, color, depth, person_mask);
     const bool image_due = shown_ % settings_.image_every == 0;
     ++shown_;
     last_pose_ = pose;
@@ -153,6 +151,11 @@ void LiveView::addFrame(int index, const Frame& frame, const cv::Mat& color,
         viz_.logTrajectory(shown_path_);
         if (s.new_keyframe) {
             logBackEnd(vo, vo.graph(), vo.keyframes() % settings_.map_every_keyframes == 0);
+        } else if (s.ba_applied_delay >= 0) {
+            // Background BA moved keyframes: their patches follow.
+            std::vector<Pose> shown;
+            for (int k = 0; k < vo.keyframes(); ++k) shown.push_back(shownKeyframe(vo.graph(), k));
+            updateDensePoses(shown);
         }
     }
 
@@ -259,8 +262,9 @@ void LiveView::logBackEnd(const VisualOdometry& vo, const PoseGraph& graph, bool
     keyframes.reserve(correction_.size());
     for (int k = 0; k < vo.keyframes(); ++k) keyframes.push_back(shownKeyframe(graph, k));
     viz_.logKeyframes(keyframes);
+    updateDensePoses(keyframes);
 
-    if (with_map) {
+    if (with_map && settings_.sparse_map) {
         // Map points move with the keyframe that created them.
         const std::vector<MapPointView> map = vo.mapPoints();
         std::vector<Eigen::Vector3d> points;
@@ -280,6 +284,30 @@ void LiveView::logBackEnd(const VisualOdometry& vo, const PoseGraph& graph, bool
     if (!loops.empty()) viz_.logLoops(loops);
 }
 
+void LiveView::logDensePatch(int k, const cv::Mat& color, const cv::Mat& depth,
+                             const cv::Mat& person_mask) {
+    if (depth.empty()) return;
+    if (!backproject_) backproject_.emplace(camera_, depth.cols, depth.rows, settings_.dense_step);
+    std::vector<Eigen::Vector3f> points;
+    std::vector<std::array<std::uint8_t, 3>> colors;
+    for (const DensePoint& p : (*backproject_)(depth, color, kDenseMaxDepth, person_mask)) {
+        points.push_back(p.position.cast<float>());   // keyframe's camera frame
+        colors.push_back({p.bgr[2], p.bgr[1], p.bgr[0]});
+    }
+    viz_.logDensePatch(k, points, colors);
+}
+
+void LiveView::updateDensePoses(const std::vector<Pose>& shown) {
+    for (const int k : movedPoses(dense_poses_, shown, kDenseMinMove, kDenseMinTurnDeg)) {
+        viz_.logDensePose(k, shown[k]);
+        if (k < static_cast<int>(dense_poses_.size())) {
+            dense_poses_[k] = shown[k];
+        } else {
+            dense_poses_.push_back(shown[k]);
+        }
+    }
+}
+
 void LiveView::showFinalCorrection(const VisualOdometry& vo, const PoseGraph& before) {
     if (tracked_ == 0) return;
     ScopedTimer timer(seconds_);
@@ -289,6 +317,11 @@ void LiveView::showFinalCorrection(const VisualOdometry& vo, const PoseGraph& be
     // Corrections relative to the graph before the final optimization; they replace the
     // earlier previews.
     snap(vo, vo.graph(), before, last_pose_, worldTruth(last_truth_), true);
+    // The last tick shows every patch exactly at its final pose (not within the re-log limits).
+    for (std::size_t k = 0; k < dense_poses_.size(); ++k) {
+        dense_poses_[k] = shownKeyframe(before, static_cast<int>(k));
+        viz_.logDensePose(static_cast<int>(k), dense_poses_[k]);
+    }
 }
 
 }  // namespace rtvm

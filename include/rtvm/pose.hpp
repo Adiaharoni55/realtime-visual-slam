@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include <Eigen/Geometry>
 
 namespace rtvm {
@@ -22,5 +24,11 @@ Pose relativePose(const Pose& a, const Pose& b);
 // If cur_old is exactly kf_old (the current frame is the keyframe itself), returns kf_new
 // exactly, without round-off.
 Pose followKeyframe(const Pose& kf_old, const Pose& kf_new, const Pose& cur_old);
+
+// The indices i where now[i] differs from shown[i] by more than max_translation (meters) or
+// max_rotation_deg, and those with no shown pose yet (i >= shown.size()). Used by the viewer
+// to re-log only the keyframes that bundle adjustment or the pose graph actually moved.
+std::vector<int> movedPoses(const std::vector<Pose>& shown, const std::vector<Pose>& now,
+                            double max_translation, double max_rotation_deg);
 
 }  // namespace rtvm

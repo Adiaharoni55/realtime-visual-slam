@@ -32,7 +32,7 @@ void printUsage(const char* program) {
               << " <TUM folder> <camera yaml>"
               << " [max_translation_m] [max_rotation_deg] [min_inliers]"
               << " [--vocab <file>] [--ba] [--backend sync|async]"
-              << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--cloud <file.ply>] [--viz-light]"
+              << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--viz-light]"
               << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]"
               << " [--pipeline] [--queue-size <n>] [--max-frames <n>] [--realtime]"
               << " [--map-reuse | --no-map-reuse] [--out <dir>]\n";
@@ -57,7 +57,7 @@ struct FramePacket {
 
 int main(int argc, char** argv) {
     // Split the arguments: "--vocab <file>", "--mask <file>", "--start <frame>", "--rrd <file>",
-    // "--cloud <file>", "--ba", "--viz" and "--viz-light" are named (anywhere), all others are positional, in order.
+    // "--ba", "--viz" and "--viz-light" are named (anywhere), all others are positional, in order.
     std::vector<std::string> positional;
     std::string vocab_path;   // empty = no loop detection
     std::string mask_path;    // empty = no masking
@@ -67,7 +67,6 @@ int main(int argc, char** argv) {
     bool viz_light = false;   // --viz-light: log less (smaller images, fewer map updates), for
                               // recordings to publish
     std::string rrd_path;     // --rrd: save the run as a Rerun recording instead
-    std::string cloud_path;   // --cloud: with --viz/--rrd, show this PLY (SLAM's frame) as backdrop
     // Threads inside the libraries (each task gets faster, but they still run one after another):
     int ceres_threads = 4;    // --ceres-threads: local BA and the pose graph (4: BA p95 111 -> 63 ms)
     int ort_threads = 0;      // --ort-threads: segmentation, 0 = ONNX Runtime's default
@@ -113,12 +112,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
             rrd_path = argv[++i];
-        } else if (arg == "--cloud") {
-            if (i + 1 >= argc) {   // no file after --cloud
-                printUsage(argv[0]);
-                return 1;
-            }
-            cloud_path = argv[++i];
         } else if (arg == "--ceres-threads" || arg == "--ort-threads" || arg == "--cv-threads") {
             if (i + 1 >= argc) {   // no number after the flag
                 printUsage(argv[0]);
@@ -185,13 +178,9 @@ int main(int argc, char** argv) {
         std::cerr << "Mask not found: " << mask_path << '\n';
         return 1;
     }
-    if (!cloud_path.empty() && !std::filesystem::exists(cloud_path)) {
-        std::cerr << "Cloud not found: " << cloud_path << '\n';
-        return 1;
-    }
 #ifndef RTVM_WITH_RERUN
-    if (viz || viz_light || !rrd_path.empty() || !cloud_path.empty()) {
-        std::cerr << "--viz / --rrd / --cloud / --viz-light: built without Rerun "
+    if (viz || viz_light || !rrd_path.empty()) {
+        std::cerr << "--viz / --rrd / --viz-light: built without Rerun "
                      "(configure with -DRTVM_WITH_RERUN=ON)\n";
         return 1;
     }
@@ -291,7 +280,7 @@ int main(int argc, char** argv) {
             std::cout << "Saving Rerun recording to " << rrd_path << '\n';
         }
         live_view = std::make_unique<rtvm::LiveView>(
-            camera, rrd_path, frames, cloud_path,
+            camera, rrd_path, frames,
             viz_light ? rtvm::VizSettings::light() : rtvm::VizSettings::full());
     }
 #endif
@@ -366,8 +355,8 @@ int main(int argc, char** argv) {
         if (live_view) {
             rtvm::ScopedTimer timer(ms_viz);
             // Processing time shown in the viewer: masking + tracking (not loading or the viewer).
-            live_view->addFrame(static_cast<int>(i) + start_frame, frames[i], p.color, p.person,
-                                pose, vo, p.ms_segment + ms_track);
+            live_view->addFrame(static_cast<int>(i) + start_frame, frames[i], p.color, p.depth,
+                                p.person, pose, vo, p.ms_segment + ms_track);
         }
 #endif
         const auto now = std::chrono::steady_clock::now();
@@ -466,20 +455,22 @@ int main(int argc, char** argv) {
     }
 
     // Optimize the pose graph: the loop edges pull the drifted poses back.
+    const rtvm::PoseGraph before = vo.graph();   // for the viewer's before/after
     if (vo.loopEdges() > 0) {
         std::cout << "Optimizing pose graph...\n";
-        const rtvm::PoseGraph before = vo.graph();   // for the viewer's before/after
         double ms_optimize = 0.0;
         {
             rtvm::ScopedTimer timer(ms_optimize);
             vo.optimize();
         }
         std::cout << "Pose graph optimization: " << ms_optimize << " ms (once, after the last frame)\n";
-#ifdef RTVM_WITH_RERUN
-        if (live_view) live_view->showFinalCorrection(vo, before);
-#endif
-        static_cast<void>(before);   // unused without Rerun
     }
+#ifdef RTVM_WITH_RERUN
+    // The final poses (the ones trajectory.txt is built from), with or without loops: the last
+    // BA results and the pose graph move the path and the dense map one last time.
+    if (live_view) live_view->showFinalCorrection(vo, before);
+#endif
+    static_cast<void>(before);   // unused without Rerun
 
     // The corrected trajectory: poses from the (optimized) graph, with the original timestamps.
     const std::vector<rtvm::Pose> optimized = vo.trajectory();

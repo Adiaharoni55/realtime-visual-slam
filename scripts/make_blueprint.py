@@ -7,8 +7,9 @@ Usage: python scripts/make_blueprint.py [out_dir]     (default: output/blueprint
 Writes two blueprints for application id "rtvm" (rerun-sdk must match the C++ SDK version):
 
   slam.rbl  for rtvm_run_vo recordings (fr2_desk, fr3_walking): the 3D scene large on the
-            left; the camera image (keypoints, mask) and the event log on the right; the
-            plots below, one view each. Plays on the "playback" timeline, so the loop-closure
+            left (the dense map growing one keyframe patch at a time, the path, keyframes,
+            gray ground truth); the camera image (keypoints, mask) and the event log on the
+            right; the plots below, one view each. Plays on the "playback" timeline, so the loop-closure
             snap is animated.
   map.rbl   for rtvm_export_cloud --rrd recordings (fr1_room_map): the 3D map on the left,
             the 2D map (labels, walls, path) on the right.

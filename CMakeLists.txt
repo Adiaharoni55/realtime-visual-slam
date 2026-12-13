@@ -114,6 +114,7 @@ add_library(rtvm_core
     src/motion.cpp
     src/visual_odometry.cpp
     src/local_map.cpp
+    src/dense.cpp
     src/pose_graph.cpp
     src/loop_detector.cpp
     src/vocabulary.cpp
@@ -180,7 +181,7 @@ if(RTVM_WITH_RERUN)
     endblock()
 
     # run_vo gets the Visualizer and its --viz / --rrd flags (#ifdef RTVM_WITH_RERUN).
-    target_sources(rtvm_run_vo PRIVATE apps/visualizer.cpp apps/live_view.cpp apps/ply_reader.cpp)
+    target_sources(rtvm_run_vo PRIVATE apps/visualizer.cpp apps/live_view.cpp)
     target_link_libraries(rtvm_run_vo PRIVATE rerun_sdk)
     target_compile_definitions(rtvm_run_vo PRIVATE RTVM_WITH_RERUN)
     # Rerun's prebuilt library targets a newer macOS (26.5) than our build (26.0), so the

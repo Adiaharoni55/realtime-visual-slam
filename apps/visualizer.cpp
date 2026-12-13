@@ -23,6 +23,22 @@ std::vector<rerun::datatypes::Vec3D> toRerun(const std::vector<Eigen::Vector3d>&
     return points;
 }
 
+// A pose as a Rerun transform (Rerun matrices are column-major: the three columns of R, one
+// after the other).
+rerun::Transform3D toTransform(const Pose& T) {
+    const Eigen::Matrix3d R = T.rotation();
+    const Eigen::Vector3d t = T.translation();
+    std::array<float, 9> columns{};
+    for (int c = 0; c < 3; ++c) {
+        for (int r = 0; r < 3; ++r) {
+            columns[3 * c + r] = static_cast<float>(R(r, c));
+        }
+    }
+    return rerun::Transform3D::from_translation_mat3x3(
+        {static_cast<float>(t.x()), static_cast<float>(t.y()), static_cast<float>(t.z())},
+        rerun::components::TransformMat3x3(columns));
+}
+
 }  // namespace
 
 struct Visualizer::Impl {
@@ -65,20 +81,7 @@ void Visualizer::setStep(std::int64_t step) {
 }
 
 void Visualizer::logCameraPose(const Pose& T_wc) {
-    // Rerun matrices are column-major: the three columns of R, one after the other.
-    const Eigen::Matrix3d R = T_wc.rotation();
-    const Eigen::Vector3d t = T_wc.translation();
-    std::array<float, 9> columns{};
-    for (int c = 0; c < 3; ++c) {
-        for (int r = 0; r < 3; ++r) {
-            columns[3 * c + r] = static_cast<float>(R(r, c));
-        }
-    }
-    impl_->rec.log("world/camera",
-                   rerun::Transform3D::from_translation_mat3x3(
-                       {static_cast<float>(t.x()), static_cast<float>(t.y()),
-                        static_cast<float>(t.z())},
-                       rerun::components::TransformMat3x3(columns)));
+    impl_->rec.log("world/camera", toTransform(T_wc));
 }
 
 void Visualizer::logFrame(const cv::Mat& bgr, const Pose& T_wc) {
@@ -148,16 +151,20 @@ void Visualizer::logGroundTruth(const std::vector<Eigen::Vector3d>& positions) {
                               .with_radii(0.004f));
 }
 
-void Visualizer::logCloud(const std::vector<Eigen::Vector3f>& points,
-                          const std::vector<std::array<std::uint8_t, 3>>& colors) {
+void Visualizer::logDensePatch(int k, const std::vector<Eigen::Vector3f>& points,
+                               const std::vector<std::array<std::uint8_t, 3>>& colors) {
     std::vector<rerun::Position3D> positions;
     std::vector<rerun::Color> rgb;
     positions.reserve(points.size());
     rgb.reserve(colors.size());
     for (const Eigen::Vector3f& p : points) positions.emplace_back(p.x(), p.y(), p.z());
     for (const auto& c : colors) rgb.emplace_back(c[0], c[1], c[2]);
-    impl_->rec.log_static("world/cloud",
-                          rerun::Points3D(positions).with_colors(rgb).with_radii({0.005f}));
+    impl_->rec.log("world/dense/kf_" + std::to_string(k) + "/points",
+                   rerun::Points3D(positions).with_colors(rgb).with_radii({0.006f}));
+}
+
+void Visualizer::logDensePose(int k, const Pose& T_wk) {
+    impl_->rec.log("world/dense/kf_" + std::to_string(k), toTransform(T_wk));
 }
 
 }  // namespace rtvm
