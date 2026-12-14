@@ -20,6 +20,13 @@
 // --straighten: with --grid, turn the map about the floor normal so the room's walls run along
 //          x and y (found on a first pass over the map itself; no ground truth needed).
 // --grid-scale: pixels per cell in the walls / path images (default 4).
+// --gravity: take "up" from the sequence's accelerometer (accelerometer.txt, turned into camera
+//          axes with the camera yaml's R_cam_acc) instead of the cameras' average orientation,
+//          and fit the floor within 5 degrees of it instead of 20.
+// --level: with --gravity and --compare-poses, turn the compared map (about its cameras'
+//          centroid) so its gravity "up" matches the reference's: removes a constant tilt of
+//          the compared poses, not drift. (A map built alone needs no levelling: its own floor
+//          fit already sets its floor frame.)
 // --rrd:   with --grid, also save the map as a Rerun recording (needs RTVM_WITH_RERUN): the
 //          cloud, the label map on the floor, heights, walls, the path, and the 2D map.
 #include <algorithm>
@@ -44,6 +51,7 @@
 
 #include "rtvm/camera.hpp"
 #include "rtvm/dense.hpp"
+#include "rtvm/gravity.hpp"
 #include "rtvm/mapping.hpp"
 #include "rtvm/motion.hpp"
 #include "rtvm/planning.hpp"
@@ -58,6 +66,10 @@
 #endif
 
 namespace {
+
+// --gravity: the floor normal may differ from gravity by at most this (20 with the cameras'
+// average up, which is tilted 12-15 degrees on handheld sequences).
+constexpr double kGravityFloorAngleDeg = 5.0;
 
 struct ColoredPoint {
     Eigen::Vector3d position;   // world coordinates
@@ -97,14 +109,18 @@ void printUsage(const char* program) {
               << " [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]"
               << " [--segment <model.onnx>] [--label-examples <folder>]"
               << " [--compare-poses <file>] [--path x0 y0 x1 y1] [--robot-radius r]"
-              << " [--straighten] [--grid-scale N] [--rrd <file.rrd>]\n";
+              << " [--straighten] [--grid-scale N] [--rrd <file.rrd>] [--gravity] [--level]\n";
 }
 
 // Fits the floor to the points and prints the plane, or nothing if no floor is found.
-// up_hint: the average of the cameras' "up" directions in the world.
+// up_hint: the average of the cameras' "up" directions in the world, or gravity (--gravity),
+// with the floor normal allowed max_angle_deg from it.
 std::optional<rtvm::Plane> fitAndPrintFloor(const std::vector<Eigen::Vector3d>& points,
-                                            const Eigen::Vector3d& up_hint) {
-    const std::optional<rtvm::FloorFit> fit = rtvm::fitFloorPlane(points, up_hint);
+                                            const Eigen::Vector3d& up_hint,
+                                            double max_angle_deg) {
+    rtvm::FloorParams params;
+    params.max_angle_deg = max_angle_deg;
+    const std::optional<rtvm::FloorFit> fit = rtvm::fitFloorPlane(points, up_hint, params);
     if (!fit) {
         std::cout << "\nFloor: not found\n";
         return std::nullopt;
@@ -856,6 +872,8 @@ int main(int argc, char** argv) {
     std::optional<Eigen::Vector4d> path_ends;   // x0 y0 x1 y1 from --path
     double robot_radius = 0.2;            // meters (a robot vacuum)
     std::string rrd_path;                 // empty = no Rerun recording
+    bool use_gravity = false;             // --gravity: up from the accelerometer
+    bool level = false;                   // --level: level the compared map with gravity
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool takes_value =
@@ -885,6 +903,8 @@ int main(int argc, char** argv) {
         else if (arg == "--max-depth") max_depth = std::stod(argv[++i]);
         else if (arg == "--floor") floor = true;
         else if (arg == "--straighten") straighten = true;
+        else if (arg == "--gravity") use_gravity = true;
+        else if (arg == "--level") level = true;
         else if (arg == "--grid") grid_path = argv[++i];
         else if (arg == "--segment") model_path = argv[++i];
         else if (arg == "--label-examples") examples_dir = argv[++i];
@@ -897,6 +917,7 @@ int main(int argc, char** argv) {
     if (positional.size() != 2 || every < 1 || step < 1 || max_depth <= 0.0 ||
         (!examples_dir.empty() && (grid_path.empty() || model_path.empty())) ||
         (!compare_path.empty() && grid_path.empty()) || (!rrd_path.empty() && grid_path.empty()) ||
+        (level && (!use_gravity || compare_path.empty())) ||
         robot_radius < 0.0 ||
         g_grid_scale < 1 || g_grid_scale > 20) {
         printUsage(argv[0]);
@@ -916,6 +937,24 @@ int main(int argc, char** argv) {
 
     const std::string dir = positional[0];
     const rtvm::PinholeCamera camera = rtvm::loadCameraFromYaml(positional[1]);
+    // --gravity: the accelerometer, turned into camera axes with the yaml's R_cam_acc.
+    std::unique_ptr<rtvm::GravitySource> gravity;
+    if (use_gravity) {
+        const std::optional<Eigen::Matrix3d> R_cam_acc =
+            rtvm::loadAccelerometerRotation(positional[1]);
+        if (!R_cam_acc) {
+            std::cerr << "--gravity: " << positional[1] << " has no R_cam_acc\n";
+            return 1;
+        }
+        auto accel = std::make_unique<rtvm::AccelerometerGravity>(
+            rtvm::readTumAccelerometer(dir + "/accelerometer.txt"), *R_cam_acc);
+        if (accel->keptSamples() == 0) {
+            std::cerr << "--gravity: no usable accelerometer samples in " << dir << '\n';
+            return 1;
+        }
+        std::cout << "Gravity: " << accel->keptSamples() << " accelerometer samples\n";
+        gravity = std::move(accel);
+    }
     // With --poses, groundtruth.txt is not read at all: the cloud comes from the RGB-D images
     // and the given poses only (e.g. SLAM's trajectory.txt, in SLAM's own frame).
     const auto frames = rtvm::associateTum(
@@ -951,6 +990,8 @@ int main(int argc, char** argv) {
     std::optional<rtvm::DepthBackprojector> backproject;   // from the first image's size
     std::vector<ColoredPoint> points;
     Eigen::Vector3d up_sum = Eigen::Vector3d::Zero();   // sum of the cameras' up in the world
+    std::vector<Eigen::Vector3d> gravity_ups;           // --gravity: each frame's up in the world
+    std::vector<Eigen::Vector3d> compare_gravity_ups;   // the same with the compared poses
     std::vector<Eigen::Vector3d> cameras;       // each used frame's camera position (world)
     std::vector<std::size_t> frame_starts{0};   // frame f's points: [frame_starts[f], [f + 1])
     std::vector<Eigen::Vector3d> compare_positions;   // the same points with the compared poses
@@ -1016,6 +1057,12 @@ int main(int argc, char** argv) {
             if (compare_pose) compare_positions.push_back(*compare_pose * p.position);
         }
         up_sum += pose->rotation() * Eigen::Vector3d(0.0, -1.0, 0.0);   // camera y points down
+        if (gravity) {
+            if (const auto up = gravity->upInCamera(frame.timestamp)) {
+                gravity_ups.push_back(pose->rotation() * *up);
+                if (compare_pose) compare_gravity_ups.push_back(compare_pose->rotation() * *up);
+            }
+        }
         cameras.push_back(pose->translation());
         if (compare_pose) compare_cameras.push_back(compare_pose->translation());
         frame_starts.push_back(points.size());
@@ -1073,7 +1120,44 @@ int main(int argc, char** argv) {
             classes.push_back(p.voc_class);
         }
 
-        const std::optional<rtvm::Plane> plane = fitAndPrintFloor(positions, up_sum / used_frames);
+        Eigen::Vector3d up_hint = up_sum / used_frames;
+        double max_angle_deg = rtvm::FloorParams{}.max_angle_deg;
+        if (gravity) {
+            const std::optional<rtvm::WorldUp> up = rtvm::combineWorldUp(gravity_ups);
+            if (!up) {
+                std::cerr << "--gravity: no frame has accelerometer data\n";
+                return 1;
+            }
+            std::cout << std::fixed << std::setprecision(4) << "\nGravity up: (" << up->up.x()
+                      << ", " << up->up.y() << ", " << up->up.z() << ") from " << up->used
+                      << " of " << up->total << " frames (" << used_frames - up->total
+                      << " without data), spread " << std::setprecision(2) << up->spread_deg
+                      << " deg; " << std::setprecision(2)
+                      << std::acos(std::clamp(up->up.dot(up_hint.normalized()), -1.0, 1.0)) *
+                             180.0 / EIGEN_PI
+                      << " deg from the cameras' average up\n";
+            up_hint = up->up;
+            max_angle_deg = kGravityFloorAngleDeg;
+            if (level) {
+                const std::optional<rtvm::WorldUp> other = rtvm::combineWorldUp(compare_gravity_ups);
+                if (!other) {
+                    std::cerr << "--level: no compared frame has accelerometer data\n";
+                    return 1;
+                }
+                const Eigen::Matrix3d R = rtvm::levelRotation(other->up, up->up);
+                Eigen::Vector3d center = Eigen::Vector3d::Zero();
+                for (const Eigen::Vector3d& c : compare_cameras) center += c;
+                center /= static_cast<double>(compare_cameras.size());
+                for (auto* v : {&compare_positions, &compare_cameras}) {
+                    for (Eigen::Vector3d& p : *v) p = R * (p - center) + center;
+                }
+                std::cout << "Level: compared map turned by " << std::setprecision(2)
+                          << Eigen::AngleAxisd(R).angle() * 180.0 / EIGEN_PI
+                          << " deg (its gravity up onto the reference's)\n";
+            }
+        }
+        const std::optional<rtvm::Plane> plane =
+            fitAndPrintFloor(positions, up_hint, max_angle_deg);
         if (!plane) return 1;
         if (floor) printHeightHistogram(positions, *plane);
         if (!grid_path.empty()) {

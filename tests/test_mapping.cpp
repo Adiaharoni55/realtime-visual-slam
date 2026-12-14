@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <iostream>
 #include <random>
 #include <vector>
 
@@ -114,6 +115,36 @@ TEST(FitFloorPlane, NoisyFloorCountsItsWholeSlab) {
         ASSERT_TRUE(fit.has_value());
         EXPECT_LT(angleDeg(fit->plane.n, kUp), 2.0);   // noisy floor: looser angle...
         EXPECT_NEAR(fit->plane.d, 0.0, 0.02);          // ...and height (noise sigma ~2.3 cm)
+    }
+}
+
+// The 200-seed version of the test above, for measuring, not for CI (slow): prints how many of
+// 200 cloud / RANSAC seed pairs pass with today's 20 degree limit (hint exact, and 15 degrees
+// off like the cameras' average up on fr1/room), and with the 5 degree limit that gravity
+// allows (hint 0, 1 or 2 degrees off: gravity's error).
+// Run: rtvm_tests --gtest_also_run_disabled_tests --gtest_filter='*NoisyFloorSeedSweep'
+TEST(FitFloorPlane, DISABLED_NoisyFloorSeedSweep) {
+    struct Setting {
+        double limit_deg, hint_error_deg;
+    };
+    for (const Setting setting :
+         {Setting{20, 0}, Setting{20, 15}, Setting{5, 0}, Setting{5, 1}, Setting{5, 2}}) {
+        const Eigen::Vector3d hint =
+            Eigen::AngleAxisd(setting.hint_error_deg * kDegToRad, Eigen::Vector3d::UnitX()) * kUp;
+        int pass = 0;
+        for (std::uint32_t s = 0; s < 200; ++s) {
+            Cloud cloud(1000u + s);
+            cloud.addFloor(1000, 0.04);
+            cloud.addPatch(3000, 0.75, -0.5, 0.5, -0.3, 0.3);
+            cloud.addWall(8000);
+            rtvm::FloorParams params;
+            params.seed = s;
+            params.max_angle_deg = setting.limit_deg;
+            const auto fit = rtvm::fitFloorPlane(cloud.points, hint, params);
+            if (fit && angleDeg(fit->plane.n, kUp) < 2.0 && std::abs(fit->plane.d) < 0.02) ++pass;
+        }
+        std::cout << "limit " << setting.limit_deg << " deg, hint " << setting.hint_error_deg
+                  << " deg off: " << pass << " of 200 pass\n";
     }
 }
 

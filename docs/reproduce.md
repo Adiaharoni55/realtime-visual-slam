@@ -54,6 +54,28 @@ cp output/trajectory.txt output/trajectory_fr1_room.txt
 cp output/map_slam_path.png docs/images/fr1_room_map.png
 ```
 
+### Gravity (failure analysis, section 15)
+
+```bash
+python3 scripts/check_gravity.py            # which sequences have accelerometer data
+python3 scripts/calibrate_gravity.py        # R_cam_acc (in configs/tum_fr1.yaml) and its error
+mkdir -p output/gravity/gravity output/gravity/level
+# The comparison above, with up from the accelerometer, then also levelling the SLAM map:
+./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
+    --segment models/deeplabv3_mobilenet.onnx --compare-poses output/trajectory_aligned.tum \
+    --grid output/gravity/gravity/map.png --out output/gravity/gravity/room_cloud.ply --floor --gravity \
+    > output/gravity/gravity/log.txt
+./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
+    --segment models/deeplabv3_mobilenet.onnx --compare-poses output/trajectory_aligned.tum \
+    --grid output/gravity/level/map.png --out output/gravity/level/room_cloud.ply --floor --gravity --level \
+    > output/gravity/level/log.txt
+python3 scripts/gravity_metrics.py output/gravity/gravity output/gravity/level
+# The floor on a desk sequence: not found without --gravity
+./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_desk configs/tum_fr1.yaml --floor --gravity
+# The 200-seed floor test
+./build/release/tests/rtvm_tests --gtest_also_run_disabled_tests --gtest_filter='*NoisyFloorSeedSweep'
+```
+
 ## Rerun recordings
 
 Configure with `-DRTVM_WITH_RERUN=ON`; viewer: `pip install rerun-sdk==0.44.0` (the same version as the C++ SDK).

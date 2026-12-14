@@ -121,6 +121,7 @@ add_library(rtvm_core
     src/bundle_adjustment.cpp
     src/segmentation.cpp
     src/mapping.cpp
+    src/gravity.cpp
     src/occupancy_grid.cpp
     src/walls.cpp
     src/planning.cpp

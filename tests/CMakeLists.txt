@@ -18,6 +18,7 @@ add_executable(rtvm_tests
     test_local_map.cpp
     test_dense.cpp
     test_mapping.cpp
+    test_gravity.cpp
     test_occupancy_grid.cpp
     test_walls.cpp
     test_planning.cpp

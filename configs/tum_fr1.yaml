@@ -6,3 +6,10 @@ cy: 255.3
 
 # Distortion, OpenCV order: k1, k2, p1, p2, k3
 distortion: [0.2624, -0.9531, -0.0054, 0.0026, 1.1633]
+# Accelerometer axes -> camera axes (x right, y down, z forward), row by row: up in the camera =
+# R_cam_acc * the accelerometer's reading. Calibrated once, offline, with the motion-capture
+# poses of fr1/xyz and fr1/desk (scripts/calibrate_gravity.py); checked on fr1/desk2 and
+# fr1/room, which weren't used to fit it. Used only by rtvm_export_cloud --gravity.
+R_cam_acc: [-0.998057,  0.060841, -0.013434,
+            -0.061335, -0.997313,  0.040069,
+            -0.010961,  0.040815,  0.999107]
