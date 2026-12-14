@@ -438,6 +438,7 @@ std::optional<LocalBaJob> VisualOdometry::makeBaJob() const {
     // 5. Copy it all out: from here on the job doesn't depend on the map.
     LocalBaJob job;
     job.frame = static_cast<int>(anchors_.size());    // this frame's index
+    job.num_map_points = static_cast<int>(map_points_.size());
     job.fixed = std::move(fixed);
     job.poses.reserve(kf_ids.size());
     for (int id : kf_ids) {
@@ -478,6 +479,7 @@ LocalBaResult solveLocalBa(const LocalBaJob& job, const PinholeCamera& camera,
 
     LocalBaResult result;
     result.frame = job.frame;
+    result.num_map_points = job.num_map_points;
     result.keyframe_ids = job.keyframe_ids;
     result.fixed = job.fixed;
     result.point_ids = job.point_ids;
@@ -493,12 +495,16 @@ void VisualOdometry::applyBaResult(const LocalBaResult& result) {
 
     // Free poses to the graph, points to the map. Keyframes and map points are never removed,
     // so every id still exists, even if tracking went on since the snapshot; checked anyway.
-    // Known limitation (async): keyframes and points made after the snapshot stay where they
-    // are, even if the keyframe they were tracked from moves; the next job includes them.
-    // followKeyframe could move them along, as it does for the current pose below, but on fr2
-    // ATE is unchanged without it (0.06113 m vs. 0.06112 sync), so it's left out.
+    // Async: keyframes and points made after the snapshot were tracked from the job's newest
+    // keyframe (or from each other). Without ba_follow_new_keyframes they stay where they are
+    // until the next job includes them; with it, they move rigidly with that keyframe.
     const int num_keyframes = graph_.numNodes();
     const int num_points = static_cast<int>(map_points_.size());
+    int newest_in_job = -1;
+    for (int id : result.keyframe_ids) newest_in_job = std::max(newest_in_job, id);
+    const bool follow = params_.ba_follow_new_keyframes && newest_in_job >= 0 &&
+                        newest_in_job + 1 < num_keyframes;
+    const Pose newest_before = follow ? graph_.pose(newest_in_job) : Pose::Identity();
     for (std::size_t i = 0; i < result.keyframe_ids.size(); ++i) {
         const int id = result.keyframe_ids[i];
         if (id < 0 || id >= num_keyframes) throw std::logic_error("BA result: unknown keyframe");
@@ -508,6 +514,17 @@ void VisualOdometry::applyBaResult(const LocalBaResult& result) {
         const int m = result.point_ids[j];
         if (m < 0 || m >= num_points) throw std::logic_error("BA result: unknown map point");
         map_points_[m].position = result.points[j];
+    }
+    if (follow) {
+        // World-frame correction of the job's newest keyframe, applied to everything after it.
+        const Pose correction = graph_.pose(newest_in_job) * newest_before.inverse();
+        for (int k = newest_in_job + 1; k < num_keyframes; ++k) {
+            graph_.setPose(k, correction * graph_.pose(k));
+        }
+        // Points made since the snapshot (by those keyframes) move with them.
+        for (int m = std::max(0, result.num_map_points); m < num_points; ++m) {
+            map_points_[m].position = correction * map_points_[m].position;
+        }
     }
 
     // The current pose was tracked relative to its keyframe; if BA moved that keyframe, the

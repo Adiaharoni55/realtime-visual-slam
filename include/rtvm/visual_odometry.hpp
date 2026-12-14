@@ -37,6 +37,10 @@ struct VoParams {
     double max_frame_translation = 0.15;            // meters the camera may move between two frames
     bool local_ba = false;                          // local bundle adjustment after each new keyframe
     int ba_window = 10;                             // how many of the newest keyframes BA may move
+    // Async BA: when a result arrives, keyframes (and their new map points) created after the
+    // job's snapshot move rigidly with the newest keyframe of the job, as the current pose does.
+    // No effect in sync mode (no keyframe is newer than the job there).
+    bool ba_follow_new_keyframes = false;
     int ba_min_observations = 20;                   // a window keyframe with fewer observations in
                                                     // the problem is fixed, not free (else degenerate)
     double ba_depth_noise = 0.01;                   // depth sigma = this * z^2 (see BundleAdjuster)
@@ -65,6 +69,8 @@ struct VoParams {
 // Plain numbers only: no cv::Mat (a cv::Mat copy shares its pixels) and no references.
 struct LocalBaJob {
     int frame = 0;                              // the frame it was made at (to measure delay)
+    int num_map_points = 0;                     // map size at snapshot time: newer points are
+                                                // ids >= this
     std::vector<int> keyframe_ids;              // graph ids, in BA pose order
     std::vector<Pose> poses;                    // their poses at snapshot time
     std::vector<bool> fixed;                    // per pose: may BA move it?
@@ -82,6 +88,7 @@ struct LocalBaJob {
 // The solved job: refined poses and points, by the same ids.
 struct LocalBaResult {
     int frame = 0;                              // the job's frame
+    int num_map_points = 0;                     // the job's map size at snapshot time
     std::vector<int> keyframe_ids;
     std::vector<Pose> poses;
     std::vector<bool> fixed;                    // fixed poses come back unchanged

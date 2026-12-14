@@ -1,13 +1,16 @@
-"""Depth scale: TUM's 5000 units per meter vs. TUM's published fr2 depth correction (x 1.031).
+"""Depth scale: TUM's 5000 units per meter vs. TUM's published depth corrections.
 
 Usage: python scripts/depth_scale_runs.py <setting> [--jobs N]
-         setting: tum    depth = raw / 5000 (configs as they are)
-                  fr2ds  fr2 sequences with depth = raw / (5000 * 1.031); fr3 unchanged (ds 1.000)
+         setting: tum      depth = raw / 5000 for fr2 and fr3 (measured before configs/tum_fr2.yaml
+                           got its depth_factor; rerunning it now gives the corrected fr2)
+                  fr2ds    fr2 sequences with depth = raw / (5000 * 1.031); fr3 unchanged (ds 1.000)
+                  fr1_tum  the fr1 sequences with depth = raw / 5000 (configs/tum_fr1.yaml)
+                  fr1ds    the fr1 sequences with depth = raw / (5000 * 1.035)
        python scripts/depth_scale_runs.py --table
 
-Sequences: fr2/desk (the sequence that showed the problem), fr2/xyz (held out, same camera),
+fr2 group: fr2/desk (the sequence that showed the problem), fr2/xyz (held out, same camera),
 fr3/structure_texture_far (control: TUM's fr3 factor is 1.000, so it must not change).
-fr1 isn't tested: each fr1 sequence wants a different factor (see docs/failure-analysis.md).
+fr1 group: fr1/desk2 (held out: not used to find the problem), fr1/xyz, fr1/desk, fr1/room.
 With BA and with BA + loop closure, --start 0..4, --ceres-threads 1. Besides ATE / rotation /
 RPE, reports the scale factor that would best align the trajectory with the ground truth
 (evo's Umeyama alignment with scale; 1.000 = no scale error) and the ATE after that alignment.
@@ -27,12 +30,20 @@ SEQUENCES = [
     ("fr2/xyz", "data/rgbd_dataset_freiburg2_xyz", "fr2"),
     ("fr3/stf", "data/rgbd_dataset_freiburg3_structure_texture_far", "fr3"),
 ]
+FR1_SEQUENCES = [
+    ("fr1/desk2", "data/rgbd_dataset_freiburg1_desk2", "fr1"),
+    ("fr1/xyz", "data/rgbd_dataset_freiburg1_xyz", "fr1"),
+    ("fr1/desk", "data/rgbd_dataset_freiburg1_desk", "fr1"),
+    ("fr1/room", "data/rgbd_dataset_freiburg1_room", "fr1"),
+]
+SETTINGS = ("tum", "fr2ds", "fr1_tum", "fr1ds")
 MODES = [("BA", ["--ba"]), ("BA+loops", ["--ba", "--vocab", "models/orb_vocab.bin"])]
 STARTS = [0, 1, 2, 3, 4]
 OUT = "output/depth_scale"
 # TUM's published depth correction factors ds (file_formats page, "Calibration of the depth
 # images"): fr1 1.035, fr2 1.031, fr3 1.000.
 FR2_DS = 1.031
+FR1_DS = 1.035
 FIELDS = ["setting", "sequence", "mode", "start", "ate_cm", "rot_deg", "rpe_cm", "loops",
           "scale", "ate_scaled_cm"]
 
@@ -40,12 +51,13 @@ FIELDS = ["setting", "sequence", "mode", "start", "ate_cm", "rot_deg", "rpe_cm",
 def camera_config(setting, camera):
     """The camera yaml for this run: the repo's config, or a copy with depth_factor set."""
     path = f"configs/tum_{camera}.yaml"
-    if setting == "tum" or camera != "fr2":
+    ds = {("fr2ds", "fr2"): FR2_DS, ("fr1ds", "fr1"): FR1_DS}.get((setting, camera))
+    if ds is None:
         return path
     os.makedirs(OUT, exist_ok=True)
-    out = f"{OUT}/tum_fr2_ds.yaml"
+    out = f"{OUT}/tum_{camera}_ds.yaml"
     with open(path) as f, open(out, "w") as g:
-        g.write(f.read().rstrip() + f"\ndepth_factor: {5000 * FR2_DS:.1f}\n")
+        g.write(f.read().rstrip() + f"\ndepth_factor: {5000 * ds:.1f}\n")
     return out
 
 
@@ -76,9 +88,10 @@ def one_run(setting, seq_name, seq, camera, mode, extra, start):
 
 def measure(setting, jobs):
     os.makedirs(f"{OUT}/runs", exist_ok=True)
-    for _, _, camera in SEQUENCES:
+    sequences = FR1_SEQUENCES if setting.startswith("fr1") else SEQUENCES
+    for _, _, camera in sequences:
         camera_config(setting, camera)   # write the yaml once, before the threads start
-    tasks = [(setting, n, s, c, mode, extra, start) for n, s, c in SEQUENCES
+    tasks = [(setting, n, s, c, mode, extra, start) for n, s, c in sequences
              for mode, extra in MODES for start in STARTS]
     rows = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -98,7 +111,7 @@ def measure(setting, jobs):
 
 def table():
     data = {}
-    for setting in ("tum", "fr2ds"):
+    for setting in SETTINGS:
         path = f"{OUT}/{setting}.csv"
         if os.path.exists(path):
             with open(path) as f:
@@ -107,7 +120,7 @@ def table():
             ("scale", "scale"), ("ate_scaled_cm", "ATE scaled cm")]
     print("| Sequence | Mode | Setting | " + " | ".join(c[1] for c in cols) + " |")
     print("|---" * (3 + len(cols)) + "|")
-    for n, _, _ in SEQUENCES:
+    for n, _, _ in SEQUENCES + FR1_SEQUENCES:
         for mode, _ in MODES:
             for setting, rows in data.items():
                 sel = [r for r in rows if r["sequence"] == n and r["mode"] == mode]
@@ -130,7 +143,7 @@ if __name__ == "__main__":
     if args == ["--table"]:
         table()
         sys.exit(0)
-    if not args or args[0] not in ("tum", "fr2ds"):
+    if not args or args[0] not in SETTINGS:
         print(__doc__)
         sys.exit(1)
     jobs = int(args[args.index("--jobs") + 1]) if "--jobs" in args else 4
