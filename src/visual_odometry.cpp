@@ -373,16 +373,24 @@ void VisualOdometry::applyReadyBaResult() {
 }
 
 std::optional<LocalBaJob> VisualOdometry::makeBaJob() const {
-    // 1. Which keyframes are free: the newest ba_window ones (never 0 or 1).
+    // 1. Which keyframes are free (the window; never 0 or 1): the newest ba_window ones, or
+    //    with ba_covisible the newest one, its most covisible ones and the newest few.
     const int n = static_cast<int>(keyframes_.size());
-    const int first_free = std::max(2, n - params_.ba_window);
-    if (first_free >= n) return std::nullopt;                    // nothing to adjust yet
+    std::vector<int> window;
+    if (params_.ba_covisible > 0 && params_.reuse_map_points) {
+        window = selectBaWindow(covisibility_, params_.ba_covisible, params_.ba_recent, n);
+    } else {
+        for (int k = std::max(2, n - params_.ba_window); k < n; ++k) window.push_back(k);
+    }
+    if (window.empty()) return std::nullopt;                     // nothing to adjust yet
+    std::vector<bool> in_window(static_cast<std::size_t>(n), false);
+    for (int k : window) in_window[static_cast<std::size_t>(k)] = true;
 
     // 2. The points seen by the free keyframes and observed at least twice in total
     //    (a point seen once gives BA nothing to compare).
     std::vector<int> point_ids;                       // map point ids in the problem (BA point order)
     std::unordered_map<int, int> point_to_ba;         // map point id -> BA point id
-    for (int k = first_free; k < n; ++k) {
+    for (int k : window) {
         for (int m : keyframes_[k].map_point) {
             if (m != -1 && map_points_[m].observations.size() >= 2 && !point_to_ba.count(m)) {
                 point_to_ba[m] = static_cast<int>(point_ids.size());
@@ -411,10 +419,20 @@ std::optional<LocalBaJob> VisualOdometry::makeBaJob() const {
     //    fixed pose can't pin down the scale. Points are continued only from the previous
     //    keyframe, so often only one keyframe outside the window sees them; then the oldest
     //    window keyframes in the problem are fixed too, until there are two.
+    //    (With a covisibility window, older keyframes inside the problem but outside the window
+    //    are fixed already; the same rule then fixes the oldest window keyframes if needed.)
     if (kf_ids.size() < 3) return std::nullopt;       // need two fixed and at least one free
-    int fix_below = first_free;                       // keyframes with id < fix_below don't move
-    if (kf_ids[1] >= fix_below) {
-        fix_below = kf_ids[1] + 1;
+    std::vector<bool> outside(kf_ids.size());
+    int num_outside = 0;
+    for (std::size_t i = 0; i < kf_ids.size(); ++i) {
+        outside[i] = !in_window[static_cast<std::size_t>(kf_ids[i])];
+        num_outside += outside[i] ? 1 : 0;
+    }
+    for (std::size_t i = 0; i < kf_ids.size() && num_outside < 2; ++i) {
+        if (!outside[i]) {
+            outside[i] = true;   // the oldest window keyframes in the problem
+            ++num_outside;
+        }
     }
 
     //    A window keyframe with only a few observations in the problem (e.g. the one right after
@@ -430,7 +448,7 @@ std::optional<LocalBaJob> VisualOdometry::makeBaJob() const {
     std::vector<bool> fixed(kf_ids.size());
     bool any_free = false;
     for (std::size_t i = 0; i < kf_ids.size(); ++i) {
-        fixed[i] = kf_ids[i] < fix_below || observation_count[i] < params_.ba_min_observations;
+        fixed[i] = outside[i] || observation_count[i] < params_.ba_min_observations;
         any_free = any_free || !fixed[i];
     }
     if (!any_free) return std::nullopt;
@@ -483,6 +501,7 @@ LocalBaResult solveLocalBa(const LocalBaJob& job, const PinholeCamera& camera,
     result.point_ids = job.point_ids;
     for (int i = 0; i < ba.numPoses(); ++i) result.poses.push_back(ba.pose(i));
     for (int j = 0; j < ba.numPoints(); ++j) result.points.push_back(ba.point(j));
+    result.observations = static_cast<int>(job.observations.size());
     result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return result;
 }
@@ -523,6 +542,20 @@ void VisualOdometry::applyBaResult(const LocalBaResult& result) {
 
     ++ba_runs_;
     ba_seconds_ += result.seconds;
+    BaRunRecord record;
+    record.frame = result.frame;
+    record.poses = static_cast<int>(result.keyframe_ids.size());
+    for (std::size_t i = 0; i < result.keyframe_ids.size(); ++i) {
+        if (result.fixed[i]) continue;
+        ++record.free;
+        const int id = result.keyframe_ids[i];
+        if (record.oldest_free < 0 || id < record.oldest_free) record.oldest_free = id;
+        record.newest_free = std::max(record.newest_free, id);
+    }
+    record.points = static_cast<int>(result.point_ids.size());
+    record.observations = result.observations;
+    record.seconds = result.seconds;
+    ba_log_.push_back(record);
 }
 
 // ---- Map reuse: tracking against the local map ----

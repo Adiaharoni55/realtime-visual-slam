@@ -36,6 +36,11 @@ struct VoParams {
     double max_frame_translation = 0.15;            // meters the camera may move between two frames
     bool local_ba = false;                          // local bundle adjustment after each new keyframe
     int ba_window = 10;                             // how many of the newest keyframes BA may move
+    // Covisibility window (needs reuse_map_points): if ba_covisible > 0, BA instead moves the
+    // newest keyframe, its ba_covisible most covisible keyframes and the ba_recent newest ones
+    // (selectBaWindow). 0: the newest ba_window in a row, as before.
+    int ba_covisible = 0;
+    int ba_recent = 1;
     int ba_min_observations = 20;                   // a window keyframe with fewer observations in
                                                     // the problem is fixed, not free (else degenerate)
     double ba_depth_noise = 0.01;                   // depth sigma = this * z^2 (see BundleAdjuster)
@@ -86,8 +91,21 @@ struct LocalBaResult {
     std::vector<bool> fixed;                    // fixed poses come back unchanged
     std::vector<int> point_ids;
     std::vector<Eigen::Vector3d> points;
+    int observations = 0;                       // problem size: observations (residual blocks)
     double seconds = 0.0;                       // solve time
     std::exception_ptr error;                   // set if solving threw (back end only)
+};
+
+// One applied local BA: its problem size and solve time (for measuring window choices).
+struct BaRunRecord {
+    int frame = 0;            // the job's frame
+    int poses = 0;            // keyframes in the problem
+    int free = 0;             // of which BA may move
+    int oldest_free = -1;     // smallest and largest free keyframe id
+    int newest_free = -1;
+    int points = 0;
+    int observations = 0;
+    double seconds = 0.0;
 };
 
 // Solves a job with Ceres. Touches nothing but its arguments: safe on any thread.
@@ -224,6 +242,7 @@ public:
     int loopEdges() const { return loop_edges_; }
     int baRuns() const { return ba_runs_; }              // how many local BAs were solved and applied
     double baSeconds() const { return ba_seconds_; }     // their total solve time (s)
+    const std::vector<BaRunRecord>& baLog() const { return ba_log_; }   // one per applied BA
     int baJobsDropped() const { return ba_jobs_dropped_; }   // async: replaced by a newer job
     int baDelayFrames() const { return ba_delay_frames_; }   // async: summed result delays (frames)
     int keyframes() const { return graph_.numNodes(); }
@@ -278,6 +297,7 @@ private:
     std::vector<LoopRecord> loops_;   // every accepted loop edge
     int ba_runs_ = 0;
     double ba_seconds_ = 0.0;
+    std::vector<BaRunRecord> ba_log_;
     int ba_jobs_dropped_ = 0;
     int ba_delay_frames_ = 0;
     CovisibilityGraph covisibility_;                // map reuse: shared points between keyframes

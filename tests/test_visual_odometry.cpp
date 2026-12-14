@@ -202,6 +202,49 @@ TEST(VisualOdometryAsyncBaTest, SameTrajectoryAsSyncAfterFinish) {
     EXPECT_NEAR(a.back().translation().x(), 39 * 8 / 525.0, 0.01);
 }
 
+TEST(VisualOdometryAsyncBaTest, CovisibilityWindowSameAsSync) {
+    // There and back along the wall: on the way back, the newest keyframe sees the same wall as
+    // old ones, so the covisibility window isn't a run of consecutive keyframes.
+    const rtvm::PinholeCamera camera(525.0, 525.0, 319.5, 239.5);
+    const std::vector<cv::Mat> out = slidingFrames(30);
+    std::vector<cv::Mat> frames = out;
+    for (int i = 28; i >= 0; --i) frames.push_back(out[static_cast<std::size_t>(i)]);
+
+    auto params = [](bool async) {
+        rtvm::VoParams p = baParams(async);
+        p.reuse_map_points = true;
+        p.ba_covisible = 3;
+        p.ba_recent = 1;
+        return p;
+    };
+    rtvm::VisualOdometry sync(camera, params(false));
+    rtvm::VisualOdometry async(camera, params(true));
+    for (const cv::Mat& gray : frames) {
+        sync.track(gray, flatDepth());
+        async.track(gray, flatDepth());
+    }
+    async.finish();
+
+    ASSERT_GT(sync.baRuns(), 0);
+    EXPECT_GT(async.baRuns(), 0);
+    // At least one window skipped keyframes: its free ids span more than their number.
+    bool gap = false;
+    for (const rtvm::BaRunRecord& r : sync.baLog()) {
+        EXPECT_GE(r.oldest_free, 2);   // keyframes 0 and 1 never move
+        gap = gap || r.newest_free - r.oldest_free + 1 > r.free;
+    }
+    EXPECT_TRUE(gap);
+
+    // Noise-free data: both end where the camera really was, back at the start.
+    const std::vector<rtvm::Pose> a = async.trajectory();
+    const std::vector<rtvm::Pose> s = sync.trajectory();
+    ASSERT_EQ(a.size(), s.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        EXPECT_LT((a[i].translation() - s[i].translation()).norm(), 0.005) << "frame " << i;
+    }
+    EXPECT_NEAR(s.back().translation().x(), 0.0, 0.01);
+}
+
 TEST(VisualOdometryAsyncBaTest, DestroyedWithoutFinishDoesNotHang) {
     // The destructor must stop the back end even when a job is waiting or being solved.
     const std::vector<cv::Mat> frames = slidingFrames(20);

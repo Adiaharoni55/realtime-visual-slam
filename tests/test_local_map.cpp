@@ -68,6 +68,20 @@ TEST(LocalMapTest, SelectsCurrentCovisibleAndRecentOnce) {
     EXPECT_EQ(ids, (std::vector<int>{5, 1, 2, 7, 6}));
 }
 
+TEST(LocalMapTest, BaWindowIsNewestCovisibleAndRecentWithoutTheFirstTwo) {
+    rtvm::CovisibilityGraph g;
+    for (int i = 0; i < 5; ++i) g.addObservation(9, {0});   // 9-0: 5 shared (most)
+    for (int i = 0; i < 4; ++i) g.addObservation(9, {1});   // 9-1: 4
+    for (int i = 0; i < 3; ++i) g.addObservation(9, {4});   // 9-4: 3
+    for (int i = 0; i < 2; ++i) g.addObservation(9, {6});   // 9-6: 2
+    // newest 9, the 3 most covisible (0, 1, 4), the 2 newest (9, 8); 0 and 1 never free.
+    EXPECT_EQ(rtvm::selectBaWindow(g, 3, 2, 10), (std::vector<int>{4, 8, 9}));
+    // Asking for more covisible keyframes than there are: all of them, sorted.
+    EXPECT_EQ(rtvm::selectBaWindow(g, 10, 1, 10), (std::vector<int>{4, 6, 9}));
+    // Only keyframes 0 and 1 exist: nothing may move.
+    EXPECT_TRUE(rtvm::selectBaWindow(rtvm::CovisibilityGraph{}, 3, 2, 2).empty());
+}
+
 TEST(LocalMapTest, PointProjectsWhereExpected) {
     rtvm::Pose pose = rtvm::Pose::Identity();
     pose.translation() = Eigen::Vector3d(0.1, 0.0, 0.0);    // camera moved 10 cm right

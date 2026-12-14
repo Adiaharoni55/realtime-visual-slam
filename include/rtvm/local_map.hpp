@@ -48,6 +48,12 @@ private:
 std::vector<int> selectLocalKeyframes(const CovisibilityGraph& covisibility, int current,
                                       int num_covisible, int num_recent, int num_keyframes);
 
+// The keyframes local BA may move: the newest one (num_keyframes - 1), its num_covisible most
+// covisible keyframes, and the num_recent newest ones. Sorted ascending, each id once.
+// Keyframes 0 and 1 are never in it: they hold the map's frame and scale.
+std::vector<int> selectBaWindow(const CovisibilityGraph& covisibility, int num_covisible,
+                                int num_recent, int num_keyframes);
+
 // A map point offered for matching: position (world) and its representative ORB descriptor.
 struct LocalMapPoint {
     int id;                      // map point id (returned in the matches)
