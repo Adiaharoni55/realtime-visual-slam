@@ -26,7 +26,8 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 
 | What | Result |
 | --- | --- |
-| Loop closure (fr2/desk, held out from the vocabulary) | ATE 13.3 → 4.6 cm (2.9×) |
+| Loop closure (fr2/desk, held out from the vocabulary) | ATE 7.1 → 3.2 cm (2.2×); with BA 1.9 cm |
+| fr2 depth calibration (TUM's published correction) | held-out fr2/xyz ATE 1.33 → 0.46 cm (2.9×); fr2/desk 5.8 → 1.9 cm |
 | BA + loop closure (fr1/room) | ATE 30.3 → 6.9 cm (4.4×) |
 | Map-point reuse (fr1/room, BA + loop closure) | ATE 9.3 → 6.9 cm, rotation 4.8° → 2.6° |
 | Person masking (fr3/walking_xyz) | 2× the correct loops (12 → 23, none wrong); ATE not reliably better |
@@ -137,12 +138,13 @@ All on [TUM RGB-D](https://cvg.cit.tum.de/data/datasets/rgbd-dataset), release b
 | --- | --- | --- | --- | --- |
 | fr1/xyz* | 5.0 | 1.6 | **1.3** | 1.4 |
 | fr1/desk* | 6.5 | 3.7 | 4.1 | **3.0** |
-| fr2/desk | 13.3 | 8.6 | **4.6** | 5.8 |
+| fr2/desk† | 7.1 | 4.5 | 3.2 | **1.9** |
 | fr1/room* | 30.3 | 21.8 | 9.8 | **6.9** |
 
 \* in the ORB vocabulary's training set; fr2/desk is held out.
+† with TUM's published fr2 depth correction ([Depth calibration](#depth-calibration-fr2)); before it: 13.3, 8.6, 4.6, 5.8.
 
-Loop closure alone cuts the error by 2.9× on fr2/desk and 3.1× on fr1/room (4.4× there with BA). PnP verification rejected all 12 false loop candidates on fr1/room. On a scene with repeating texture (fr3/structure_texture_far), one false loop still passed with 51 inliers and pushed ATE to 41.7 cm; a consistency check against odometry now rejects it, without rejecting any loop on the four sequences above. BA and loop closure don't simply add up: combined, they're worse than loop closure alone on fr2/desk, most likely because the pose graph weights all edges equally.
+Loop closure alone cuts the error by 2.2× on fr2/desk and 3.1× on fr1/room (3.8× and 4.4× with BA). PnP verification rejected all 12 false loop candidates on fr1/room. On a scene with repeating texture (fr3/structure_texture_far), one false loop still passed with 51 inliers and pushed ATE to 41.7 cm; a consistency check against odometry now rejects it, without rejecting any loop on the four sequences above. Before the fr2 depth correction, BA + loop closure was worse than loop closure alone on fr2/desk (5.8 vs. 4.6 cm); most of that was a 3% scale error in the depth, which no back end can remove ([failure analysis, section 13](docs/failure-analysis.md#13-the-largest-remaining-error-depth-scale-not-the-back-end)). On fr3/structure_texture_far, BA + loop closure is still worse than BA alone, because its loop edges are imprecise and the pose graph weights all edges equally.
 
 ![Accepted loop candidates on the true path of fr2/desk](docs/images/fr2_desk_loop_pairs.png)
 ![fr2/desk with loop closure: the loop closes](docs/images/fr2_desk_map_loop.png)
@@ -155,10 +157,25 @@ Before v1.1, each keyframe matched only its predecessor, so a point seen again l
 | --- | --- | --- | --- | --- |
 | fr1/xyz | 1.38 ± 0.01 cm | 1.40 ± 0.02 cm | 1.73° | 1.86° |
 | fr1/desk | 3.63 ± 0.01 cm | 2.97 ± 0.02 cm | 3.91° | 3.15° |
-| fr2/desk | 6.13 ± 0.03 cm | 5.77 ± 0.03 cm | 1.98° | 1.90° |
+| fr2/desk† | 2.34 ± 0.01 cm | 1.89 ± 0.01 cm | 2.05° | 1.75° |
 | fr1/room | 9.34 ± 0.22 cm | 6.90 ± 0.02 cm | 4.79° | 2.60° |
 
-With local BA alone, the gain is larger (fr1/room 28.9 → 21.7 cm, fr1/xyz 3.9 → 1.6 cm). The dense cloud of fr1/room built from SLAM poses moves closer to the one from motion-capture poses (median per-pixel distance 10.1 → 6.6 cm). The price is time: each BA window has more observations, so sequential processing takes 27–43 ms per frame instead of 20–26 ms. Two further stages were tried and dropped, refining every frame's pose on the local map (unstable between runs) and merging points after loop closure with a full BA (fr2/desk 6.1 → 7.5 cm): [map reuse](docs/map-reuse.md), [failure analysis, section 12](docs/failure-analysis.md#12-map-reuse-per-frame-refinement-and-fusion-after-loops-didnt-help).
+† with the fr2 depth correction; before it: 6.13 ± 0.03 → 5.77 ± 0.03 cm, 1.98° → 1.90°.
+
+With local BA alone, the gain is larger (fr1/room 28.9 → 21.7 cm, fr1/xyz 3.9 → 1.6 cm). The dense cloud of fr1/room built from SLAM poses moves closer to the one from motion-capture poses (median per-pixel distance 10.1 → 6.6 cm). The price is time: each BA window has more observations, so sequential processing takes 27–43 ms per frame instead of 20–26 ms. Two further stages were tried and dropped, refining every frame's pose on the local map (unstable between runs) and merging points after loop closure with a full BA (fr2/desk 6.1 → 7.5 cm, before the depth correction): [map reuse](docs/map-reuse.md), [failure analysis, section 12](docs/failure-analysis.md#12-map-reuse-per-frame-refinement-and-fusion-after-loops-didnt-help).
+
+### Depth calibration (fr2)
+
+Every fr2 trajectory came out 3–4% too large, the same in every run and already before BA and loops. TUM publishes a depth correction per camera (fr2: 1.031) but says the depth images are already corrected; the measurements say fr2's aren't. fr2 now uses depth = raw / (5000 × 1.031) (`depth_factor` in `configs/tum_fr2.yaml`). The factor is TUM's, not fitted, and was judged on fr2/xyz, which wasn't used to find the problem; fr3 is the control. Mean ± std over 5 runs, ATE in cm; "scale" is the factor that would best align the trajectory with the ground truth (1 = no scale error):
+
+| Sequence | Mode | Depth / 5000 | Depth / (5000 × 1.031) | Scale |
+| --- | --- | --- | --- | --- |
+| fr2/xyz (held out) | BA | 1.12 ± 0.01 | **0.49 ± 0.01** | 0.973 → 1.002 |
+| fr2/xyz (held out) | BA + loop closure | 1.33 ± 0.03 | **0.46 ± 0.02** | 0.967 → 0.997 |
+| fr2/desk (showed the problem) | BA + loop closure | 5.77 ± 0.03 | 1.89 ± 0.01 | 0.970 → 0.999 |
+| fr3/structure_texture_far (control) | BA + loop closure | 6.10 ± 0.05 | unchanged | 1.023 |
+
+With the scale aligned, ATE hardly changes (fr2/xyz 0.47 → 0.45 cm): the gain is calibration, not a new algorithm. Rotation error on fr2/xyz with loops rises slightly (1.59° → 1.71°). fr1 stays uncorrected: its sequences want different factors (1.02–1.05), so there's no defensible constant. Found by ruling out the back end first: a covisibility window for BA didn't help, and neither did replacing the loop edges with the ground truth (a diagnostic): [failure analysis, section 13](docs/failure-analysis.md#13-the-largest-remaining-error-depth-scale-not-the-back-end).
 
 ### Dynamic scenes
 
@@ -218,7 +235,7 @@ The dense map grows live: each keyframe adds a patch of its depth image (every 1
 
 ### Real-time performance
 
-Median of 5 runs on AC power (ATE: mean ± std). fr2/desk with BA and loop closure; fr3/walking_xyz with loop closure and masking. "Pose gap" is the time between two consecutive poses: the pause a robot would see.
+Median of 5 runs on AC power (ATE: mean ± std; fr2 measured before the depth correction). fr2/desk with BA and loop closure; fr3/walking_xyz with loop closure and masking. "Pose gap" is the time between two consecutive poses: the pause a robot would see.
 
 | Config | Throughput | Latency mean / p95 | Pose gap p95 / worst | Frames > 33 ms | Frames dropped | ATE | Peak memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -233,14 +250,15 @@ Each frame moves through the pipeline's threads and is never shared; bundle adju
 
 ### Reproducibility
 
-The Docker image runs the tracking table's configurations on Linux with one command ([Quick start](#quick-start)), for arm64 and x86-64. Linux and macOS are each deterministic, but they don't give identical single runs: compiler rounding differences most likely flip a few RANSAC inlier decisions, and the trajectories drift apart. With loop closure, the difference is up to 0.7 cm (fr2/desk: 6.13 ± 0.03 cm on macOS, 5.80 ± 0.11 cm on Linux over 5 runs); odometry alone, which only accumulates error, differs more (fr1/room: 30.3 vs. 23.0 cm). The conclusions are the same on both. Full comparison (measured with v1.0, before map-point reuse): [failure analysis, section 11](docs/failure-analysis.md#11-linux-and-macos-give-different-single-runs).
+The Docker image runs the tracking table's configurations on Linux with one command ([Quick start](#quick-start)), for arm64 and x86-64. Linux and macOS are each deterministic, but they don't give identical single runs: compiler rounding differences most likely flip a few RANSAC inlier decisions, and the trajectories drift apart. With loop closure, the difference is up to 0.7 cm (fr2/desk, before the depth correction: 6.13 ± 0.03 cm on macOS, 5.80 ± 0.11 cm on Linux over 5 runs); odometry alone, which only accumulates error, differs more (fr1/room: 30.3 vs. 23.0 cm). The conclusions are the same on both. Full comparison (measured with v1.0, before map-point reuse): [failure analysis, section 11](docs/failure-analysis.md#11-linux-and-macos-give-different-single-runs).
 
 ## Limitations
 
 - **Recorded data only:** evaluated on TUM RGB-D sequences, with the camera simulated at its recorded timestamps; no live camera.
 - **Masking isn't real-time on a CPU:** segmentation (~43 ms) can't keep up with 30 FPS, so 21% of frames are dropped.
 - **Masking doesn't reliably improve ATE,** though it doubles the correct loops; most failures on walking_xyz happen while the camera faces the ceiling.
-- **BA + loop closure** is worse than loop closure alone on fr2/desk, and worse than BA alone on fr3/structure_texture_far, most likely because pose-graph edges are weighted equally, not by their uncertainty.
+- **BA + loop closure** is worse than BA alone on fr3/structure_texture_far: its loop edges are imprecise, and pose-graph edges are weighted equally, not by their uncertainty.
+- **fr1 has a scale error too** (trajectories 1–5% too small), but a different one per sequence, so it isn't corrected.
 - **Single runs differ between Linux and macOS:** by up to 0.7 cm with loop closure, more for odometry alone.
 - **The map is compared with a reference map, not ground truth:** the reference uses the motion-capture poses and the same mapping code.
 - **No desk class:** the segmentation model (Pascal VOC classes) has none, so desks are unlabeled obstacles.

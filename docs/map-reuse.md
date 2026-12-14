@@ -34,6 +34,8 @@ the result goes into `docs/failure-analysis.md`.
 frame from one run alone with the default 4 Ceres threads. Mean ± std; "3+" is the share of
 points seen by 3 or more keyframes.
 
+Measured before the fr2 depth correction (fr2 then used depth = raw / 5000; see [failure analysis, section 13](failure-analysis.md#13-the-largest-remaining-error-depth-scale-not-the-back-end)). The comparison between stages holds; fr2/desk's absolute values are now lower.
+
 | Sequence | Mode | Stage | ATE cm | rot ° | RPE cm | obs/pt | 3+ % | ms/frame |
 |---|---|---|---|---|---|---|---|---|
 | fr1/xyz | BA | off | 3.89 ± 0.03 | 5.69 ± 0.03 | 2.28 ± 0.01 | 1.34 | 7.3 | 24.5 |

@@ -1,6 +1,6 @@
 # Failure analysis
 
-Sections 1–5 cover the visual odometry, section 6 the backend, sections 7–9 loop closure and dynamic scenes, section 10 the occupancy map, section 11 the difference between Linux and macOS, and section 12 the map-reuse stages that didn't help.
+Sections 1–5 cover the visual odometry, section 6 the backend, sections 7–9 loop closure and dynamic scenes, section 10 the occupancy map, section 11 the difference between Linux and macOS, section 12 the map-reuse stages that didn't help, and section 13 the search for the largest remaining error: a covisibility window for BA (no gain), an oracle test of the loop edges, and the fr2 depth scale.
 
 Frame-to-keyframe RGB-D visual odometry: ORB features, PnP + RANSAC on depth-backprojected points, and a new keyframe after 0.05 m, 5° or fewer than 100 inliers. No backend optimization yet. Evaluated with [evo](https://github.com/MichaelGrupp/evo) (`--align`; RPE over 1-second windows, all pairs).
 
@@ -70,6 +70,8 @@ On fr2/desk, the ATE over time is U-shaped: 22–26 cm at the start, about 4 cm 
 BA alone improves ATE on all four sequences, and loop closure alone improves it strongly. Combined, the result is better than loop closure alone on fr1/desk and fr1/room, but worse on fr2/desk (4.6 → 6.1 cm).
 
 An experiment explains part of it: without re-measuring the chain edges from the BA-refined poses, the pose graph converges to exactly the loop-closure-only result (identical to 4 decimals). Its solution depends only on the edges, so BA's work is discarded. With re-measured edges, BA counts, but every edge is still weighted equally, although BA-refined chain edges and PnP loop edges differ in accuracy. Weighting edges by their uncertainty, and a global BA after loop closure with merged map points (as in ORB-SLAM), are the next steps.
+
+Later measurement (section 13): most of the fr2/desk gap was a 3% depth scale error. With TUM's fr2 depth correction, BA + loop closure is 1.9 cm, better than loop closure alone (3.2 cm).
 
 ## 7. False loops from repeating texture (fixed)
 
@@ -200,6 +202,60 @@ Map reuse has three stages (docs/map-reuse.md). Stage A (new keyframes re-find e
 
 **Cost of A.** Points are seen 1.8–2.5 times instead of 1.3–1.5 times, so each local BA has more observations and more fixed keyframes: ms per frame goes from 20–26 to 27–43, almost all of it local BA (fr2/desk: 4.6 → 11.5 ms). In the real-time configuration it still fits: fr2/desk, pipeline + async BA, 0 frames over 33 ms (worst gap 16 ms).
 
+## 13. The largest remaining error: depth scale, not the back end
+
+After stages B and C (section 12), a third back-end change didn't help either. Before trying a fourth, the remaining error was taken apart.
+
+**Covisibility window for local BA (removed, tag `exp/covis-ba`).** Instead of the newest 10 keyframes in a row, BA moved the newest keyframe, its most covisible keyframes and a few recent ones. Rule fixed in advance: replace the default only if mean BA + loops ATE is lower on at least 3 of 4 sequences and no worse than 2 std on any. ATE in cm, mean ± std over 5 runs (`--start 0..4`, `--ceres-threads 1`):
+
+| Sequence | Newest 10 (default) | Newest + 10 covisible | Newest + 15 covisible | + 10 covisible + 3 recent |
+| --- | --- | --- | --- | --- |
+| fr1/xyz | 1.40 ± 0.02 | 1.37 ± 0.02 | 1.38 | 1.38 |
+| fr1/desk | 2.97 ± 0.02 | 2.97 ± 0.02 | 2.97 | 2.97 |
+| fr2/desk | 5.77 ± 0.03 | 5.76 ± 0.03 | 5.76 | 5.76 |
+| fr1/room | 6.90 ± 0.02 | 6.92 ± 0.03 | 7.10 ± 0.01 | 6.92 |
+
+None passes. The windows hardly differ: a new keyframe's most covisible keyframes are mostly its newest predecessors (10–11 free keyframes on average against 9.7), and older keyframes that see the same points are already in the problem as fixed poses. 15 covisible keyframes add 50% observations and make fr1/room worse.
+
+**Oracle test: are the loop edges the limit?** Diagnostic only, it uses the ground truth: `--oracle-loops` replaces every accepted loop edge's PnP measurement by the true relative pose before the pose graph is optimized (the pose graph runs once, after the last frame, so tracking is unchanged). Same loops, same BA, mean ± std over 5 runs:
+
+| Sequence | Loop edge error (median / max) | BA + loops | With true loop edges |
+| --- | --- | --- | --- |
+| fr1/xyz | 1.3 / 4.9 cm | 1.40 ± 0.02 | 1.32 ± 0.03 |
+| fr1/desk | 1.9 / 8.3 cm | 2.97 ± 0.02 | 2.42 ± 0.03 |
+| fr2/desk | 1.1 / 2.2 cm | 5.77 ± 0.03 | 5.71 ± 0.06 |
+| fr1/room | 1.3 / 4.8 cm | 6.90 ± 0.02 | 6.74 ± 0.02 |
+
+Perfect loop edges gain 0.06–0.16 cm, except on fr1/desk, where a few loop edges are off by 7–8 cm (0.55 cm). The covisibility window doesn't help with true loop edges either (fr1/room 6.76, fr2/desk 5.70). So the back end isn't what limits these sequences.
+
+**The scale.** Aligning with a scale factor as well (evo `--correct_scale`) shows a systematic error: the factor that best fits the ground truth is the same in every run, and it's there before BA and loops already (odometry alone), so it comes from the depth:
+
+| Sequence | Scale (odometry → final) | ATE | ATE with scale aligned |
+| --- | --- | --- | --- |
+| fr2/desk | 0.960 → 0.970 | 5.77 | 1.98 |
+| fr1/room | 1.049 → 1.051 | 6.90 | 4.82 |
+| fr1/desk | 1.012 → 1.020 | 2.97 | 2.44 |
+| fr1/xyz | 1.02 → 1.02–1.03 | 1.40 | 1.33 |
+| fr3/structure_texture_far (control) | 1.002 → 1.023 | 6.10 | 4.98 |
+
+On fr2, every trajectory is 3–4% too large. TUM's documentation (file_formats, "Calibration of the depth images") lists a depth correction factor per camera, fr1 1.035, fr2 1.031, fr3 1.000, and adds: "We already pre-scaled the depth images of all sequences accordingly, so that no action on your side is necessary." The measurements disagree for fr2: 1/1.031 = 0.970, exactly the factor found on fr2/desk. fr3, whose factor is 1.000, shows no scale error before loops (the 1.023 after loops comes from its imprecise loop edges, section 7).
+
+**The fix and the held-out check.** Depth was converted with a hard-coded 5000 in four places; it's now one value of the camera config (`depth_factor`, default 5000, byte-identical results). `configs/tum_fr2.yaml` sets 5000 × 1.031 = 5155. The factor is TUM's published one, not fitted. It was judged on fr2/xyz, which wasn't used to find the problem (same camera); fr3/structure_texture_far is the control. Mean ± std over 5 runs:
+
+| Sequence | Mode | ATE with 5000 | ATE with 5155 | Scale | RPE (30 frames) |
+| --- | --- | --- | --- | --- | --- |
+| fr2/xyz (held out) | BA | 1.12 ± 0.01 | **0.49 ± 0.01** | 0.973 → 1.002 | 0.47 → 0.43 |
+| fr2/xyz (held out) | BA + loops | 1.33 ± 0.03 | **0.46 ± 0.02** | 0.967 → 0.997 | 0.49 → 0.43 |
+| fr2/desk (showed the problem) | BA | 8.58 ± 0.00 | 4.50 ± 0.01 | 0.960 → 0.989 | 1.54 → 1.07 |
+| fr2/desk (showed the problem) | BA + loops | 5.77 ± 0.03 | 1.89 ± 0.01 | 0.970 → 0.999 | 1.48 → 1.08 |
+| fr3/structure_texture_far (control) | both | | identical | 1.002 | |
+
+On held-out fr2/xyz the error drops 2.9×. The ATE with scale aligned hardly changes (0.47 → 0.45 cm), so the whole gain is the scale: a calibration fix, not a better algorithm. One cost: rotation error on fr2/xyz with loops goes from 1.59° to 1.71° (std 0.08°).
+
+**fr1 stays at 5000.** Its sequences want different factors (1.02 on fr1/xyz and fr1/desk, 1.05 on fr1/room), and in the opposite direction from TUM's fr1 factor, so there is no defensible constant: a known limitation, not something to tune on these sequences.
+
+**What it says about sections 6 and 12.** On fr2/desk, much of what looked like drift (section 5) and like BA and loop closure working against each other (section 6) was a 3% scale error that no back end can remove. Improvements to BA were measured against an error budget dominated by the sensor.
+
 ## Next steps
 
 | Problem | Fix | Status |
@@ -213,5 +269,8 @@ Map reuse has three stages (docs/map-reuse.md). Stage A (new keyframes re-find e
 | Points seen by too few keyframes | map reuse: re-find local-map points at new keyframes (section 12) | Done (v1.1) |
 | Merged map points + full BA after loops; per-frame refinement on the local map (section 12) | tried (tag `exp/map-reuse-bc`): C worse on fr2/desk, B unstable | Tried, removed |
 | Failures while facing the ceiling: too little valid depth (section 9) | keep the motion through failed frames instead of losing it | Planned |
+| fr2 trajectories 3–4% too large (section 13) | TUM's published fr2 depth correction (5000 × 1.031) in the camera config | Done |
+| fr1 scale error, different per sequence (section 13) | none found that isn't fitted on the test sequences | Open |
+| Covisibility window for local BA (section 13) | tried (tag `exp/covis-ba`): no gain, also with true loop edges | Tried, removed |
 | Bad regions at depth edges (section 9) | test the hypothesis: mask the patch by hand vs. random patches | Planned |
 | Desk chosen as the floor; desks erased by rays; one-frame labels (section 10) | slab per plane, more RANSAC tries; one update per cell per frame; one vote per cell per frame | Done (v0.4) |
