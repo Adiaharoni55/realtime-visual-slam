@@ -35,7 +35,7 @@ void printUsage(const char* program) {
               << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--viz-light]"
               << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]"
               << " [--pipeline] [--queue-size <n>] [--max-frames <n>] [--realtime]"
-              << " [--map-reuse | --no-map-reuse] [--ba-covisible <n>] [--ba-recent <n>]"
+              << " [--map-reuse | --no-map-reuse]"
               << " [--out <dir>]\n"
               << "  --oracle-loops  diagnostic: uses ground truth (loop edges replaced by the true\n"
               << "                  relative pose before the pose graph). Not a SLAM result.\n";
@@ -92,10 +92,6 @@ int main(int argc, char** argv) {
     // --map-reuse: new keyframes re-find the local map's points (more observations per point,
     // see docs/map-reuse.md); --no-map-reuse: off.
     bool map_reuse = rtvm::VoParams{}.reuse_map_points;   // the library default
-    // --ba-covisible / --ba-recent: BA moves the newest keyframe, its n most covisible ones and
-    // the m newest (needs map reuse). 0 (default): the newest ba_window keyframes in a row.
-    int ba_covisible = rtvm::VoParams{}.ba_covisible;
-    int ba_recent = rtvm::VoParams{}.ba_recent;
     std::string out_dir = "output";   // --out: where the trajectories and CSVs go
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -132,17 +128,12 @@ int main(int argc, char** argv) {
             if (arg == "--ceres-threads") ceres_threads = n;
             else if (arg == "--ort-threads") ort_threads = n;
             else cv_threads = n;
-        } else if (arg == "--max-frames" || arg == "--queue-size" || arg == "--ba-covisible" ||
-                   arg == "--ba-recent") {
+        } else if (arg == "--max-frames" || arg == "--queue-size") {
             if (i + 1 >= argc) {   // no number after the flag
                 printUsage(argv[0]);
                 return 1;
             }
-            const int n = std::stoi(argv[++i]);
-            if (arg == "--max-frames") max_frames = n;
-            else if (arg == "--queue-size") queue_size = n;
-            else if (arg == "--ba-covisible") ba_covisible = n;
-            else ba_recent = n;
+            (arg == "--max-frames" ? max_frames : queue_size) = std::stoi(argv[++i]);
         } else if (arg == "--backend") {
             if (i + 1 >= argc) {   // no mode after --backend
                 printUsage(argv[0]);
@@ -219,12 +210,6 @@ int main(int argc, char** argv) {
     params.ceres_threads = ceres_threads;
     params.async_ba = async_ba;
     params.reuse_map_points = map_reuse;
-    params.ba_covisible = ba_covisible;
-    params.ba_recent = ba_recent;
-    if (ba_covisible > 0 && !map_reuse) {
-        std::cerr << "--ba-covisible needs map reuse (the covisibility graph)\n";
-        return 1;
-    }
     if (cv_threads >= 0) cv::setNumThreads(cv_threads);   // 0 or 1: OpenCV runs single-threaded
 
     std::cout << "Threads: Ceres " << ceres_threads << ", ONNX Runtime "
@@ -241,14 +226,9 @@ int main(int argc, char** argv) {
     std::cout << "Keyframe thresholds: " << params.max_translation << " m, "
               << params.max_rotation_deg << " deg, " << params.min_inliers << " inliers\n";
     std::cout << "Local BA: "
-              << (params.local_ba
-                      ? "on (window " +
-                            (ba_covisible > 0 ? "newest + " + std::to_string(ba_covisible) +
-                                                    " covisible + " + std::to_string(ba_recent) +
-                                                    " recent"
-                                              : std::to_string(params.ba_window)) +
-                            ", " + (async_ba ? "async" : "sync") + ")"
-                      : std::string("off"))
+              << (params.local_ba ? "on (window " + std::to_string(params.ba_window) + ", " +
+                                        (async_ba ? "async" : "sync") + ")"
+                                  : std::string("off"))
               << '\n';
     std::cout << "Map reuse: "
               << (map_reuse ? "on" : "off")
@@ -551,11 +531,10 @@ int main(int argc, char** argv) {
     // Every applied local BA: problem size and solve time.
     if (params.local_ba) {
         std::ofstream ba_csv(output_dir / "ba.csv");
-        ba_csv << "frame,poses,free,oldest_free,newest_free,points,observations,ms\n";
+        ba_csv << "frame,poses,free,points,observations,ms\n";
         for (const rtvm::BaRunRecord& r : vo.baLog()) {
-            ba_csv << r.frame << ',' << r.poses << ',' << r.free << ',' << r.oldest_free << ','
-                   << r.newest_free << ',' << r.points << ',' << r.observations << ','
-                   << 1000.0 * r.seconds << '\n';
+            ba_csv << r.frame << ',' << r.poses << ',' << r.free << ',' << r.points << ','
+                   << r.observations << ',' << 1000.0 * r.seconds << '\n';
         }
     }
 

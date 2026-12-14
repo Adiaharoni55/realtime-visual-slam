@@ -79,16 +79,6 @@ std::vector<int> selectLocalKeyframes(const CovisibilityGraph& covisibility, int
     return result;
 }
 
-std::vector<int> selectBaWindow(const CovisibilityGraph& covisibility, int num_covisible,
-                                int num_recent, int num_keyframes) {
-    std::vector<int> window = selectLocalKeyframes(covisibility, num_keyframes - 1, num_covisible,
-                                                   num_recent, num_keyframes);
-    window.erase(std::remove_if(window.begin(), window.end(), [](int id) { return id < 2; }),
-                 window.end());
-    std::sort(window.begin(), window.end());
-    return window;
-}
-
 std::vector<ProjectedPoint> projectMapPoints(const std::vector<LocalMapPoint>& points,
                                              const Pose& camera_pose, const PinholeCamera& camera,
                                              int width, int height, double min_depth) {
