@@ -1,4 +1,4 @@
-# TUM RGB-D, Freiburg 1 camera (RGB)
+# TUM RGB-D, Freiburg 2 camera (RGB)
 fx: 520.9
 fy: 521.0
 cx: 325.1
@@ -6,3 +6,10 @@ cy: 249.7
 
 # Distortion, OpenCV order: k1, k2, p1, p2, k3
 distortion: [0.2312, -0.7849, -0.0033, -0.0001, 0.9172]
+
+# Raw depth units per meter: depth = raw / depth_factor. TUM's format is 5000, times TUM's
+# published fr2 depth correction 1.031 (cvg.cit.tum.de/data/datasets/rgbd-dataset/file_formats,
+# "Calibration of the depth images"). TUM's note says the PNGs are already pre-scaled, but
+# without it every fr2 trajectory comes out 3-4% too large, also on held-out fr2/xyz; with it
+# the scale error is gone (docs/failure-analysis.md, section 13). fr1 and fr3 stay at 5000.
+depth_factor: 5155.0

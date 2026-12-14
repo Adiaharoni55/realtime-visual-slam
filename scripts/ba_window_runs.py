@@ -5,6 +5,8 @@ Usage: python scripts/ba_window_runs.py <setting> [--jobs N]
                   cov10  the newest keyframe + its 10 most covisible
                   cov15  the newest keyframe + its 15 most covisible
                   cov10r3  cov10 plus the 3 newest
+                  base_oracle, cov10_oracle  the same, with loop edges replaced by the
+                           ground truth (diagnostics, BA + loops only)
        python scripts/ba_window_runs.py --table      (all settings measured so far)
 
 For fr1/xyz, fr1/desk, fr2/desk and fr1/room, with BA and with BA + loop closure, runs
@@ -37,6 +39,9 @@ SETTINGS = {
     "cov10": ["--ba-covisible", "10", "--ba-recent", "1"],
     "cov15": ["--ba-covisible", "15", "--ba-recent", "1"],
     "cov10r3": ["--ba-covisible", "10", "--ba-recent", "3"],
+    # Diagnostics: loop edges replaced by the ground truth (BA + loops only).
+    "base_oracle": ["--oracle-loops"],
+    "cov10_oracle": ["--ba-covisible", "10", "--ba-recent", "1", "--oracle-loops"],
 }
 OUT = "output/ba_window"
 FIELDS = ["setting", "sequence", "mode", "start", "ate_cm", "rot_deg", "rpe_cm", "loops",
@@ -72,7 +77,8 @@ def one_run(setting, seq_name, seq, camera, mode, extra, start):
 def measure(setting, jobs):
     os.makedirs(f"{OUT}/runs", exist_ok=True)
     tasks = [(setting, n, s, c, mode, extra, start) for n, s, c in SEQUENCES
-             for mode, extra in MODES for start in STARTS]
+             for mode, extra in MODES for start in STARTS
+             if not ("--oracle-loops" in SETTINGS[setting] and mode == "BA")]
     rows = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         for row in pool.map(lambda t: one_run(*t), tasks):

@@ -34,8 +34,8 @@ MotionEstimate estimateMotion(const FrameFeatures& a, const FrameFeatures& b,
 std::vector<Eigen::Vector2d> undistortPixels(const std::vector<cv::Point2f>& pixels, const PinholeCamera& camera);
 
 
-// Depth in meters at a raw pixel of a 16-bit TUM depth image (5000 = 1 m),
+// Depth in meters at a raw pixel of a 16-bit depth image (raw / depth_factor; TUM: 5000 = 1 m),
 // or empty if the pixel is outside the image or has no reading (0).
-std::optional<double> depthAt(const cv::Mat& depth, const cv::Point2f& pixel);
+std::optional<double> depthAt(const cv::Mat& depth, const cv::Point2f& pixel, double depth_factor);
 
 }  // namespace rtvm

@@ -52,6 +52,10 @@ public:
     // Loop edges keep their original measurement.
     void refreshChainEdges();
 
+    // Overwrite one edge's measurement (diagnostics: e.g. replace a loop edge with the true
+    // relative pose). Throws std::out_of_range for a bad index.
+    void setEdgeMeasurement(int index, const Pose& measured);
+
 private:
     struct Node {
         Eigen::Vector3d p;

@@ -36,7 +36,9 @@ void printUsage(const char* program) {
               << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]"
               << " [--pipeline] [--queue-size <n>] [--max-frames <n>] [--realtime]"
               << " [--map-reuse | --no-map-reuse] [--ba-covisible <n>] [--ba-recent <n>]"
-              << " [--out <dir>]\n";
+              << " [--out <dir>]\n"
+              << "  --oracle-loops  diagnostic: uses ground truth (loop edges replaced by the true\n"
+              << "                  relative pose before the pose graph). Not a SLAM result.\n";
 }
 
 // One frame on its way through the stages: load -> segment -> track. In --pipeline mode the
@@ -65,6 +67,10 @@ int main(int argc, char** argv) {
     bool local_ba = false;    // --ba: local bundle adjustment after each keyframe
     int start_frame = 0;      // --start: skip the frames before this one (for repeated runs)
     bool viz = false;         // --viz: show the run live in the Rerun viewer
+    // --oracle-loops (diagnostics only): before the pose graph is optimized, every loop edge's
+    // PnP measurement is replaced by the true relative pose from groundtruth.txt. Shows how much
+    // loop-edge error limits the result. Not a SLAM result: it uses the ground truth.
+    bool oracle_loops = false;
     bool viz_light = false;   // --viz-light: log less (smaller images, fewer map updates), for
                               // recordings to publish
     std::string rrd_path;     // --rrd: save the run as a Rerun recording instead
@@ -165,6 +171,8 @@ int main(int argc, char** argv) {
             pipeline = true;
         } else if (arg == "--ba") {
             local_ba = true;          // a flag: no value follows
+        } else if (arg == "--oracle-loops") {
+            oracle_loops = true;
         } else if (arg == "--viz") {
             viz = true;
         } else if (arg == "--viz-light") {
@@ -278,6 +286,7 @@ int main(int argc, char** argv) {
     }
 
     std::vector<rtvm::TimedPose> trajectory;
+    std::vector<std::size_t> keyframe_frame;   // keyframe id -> index into frames
     std::ofstream csv(output_dir / "stats.csv");
     if (!csv) {
         std::cerr << "Could not open " << (output_dir / "stats.csv") << '\n';
@@ -371,6 +380,7 @@ int main(int argc, char** argv) {
 
         const auto& s = vo.lastStats();
         trajectory.push_back({frames[i].timestamp, pose});
+        if (s.new_keyframe) keyframe_frame.push_back(i);
 
 #ifdef RTVM_WITH_RERUN
         if (live_view) {
@@ -477,6 +487,30 @@ int main(int argc, char** argv) {
 
     // Optimize the pose graph: the loop edges pull the drifted poses back.
     const rtvm::PoseGraph before = vo.graph();   // for the viewer's before/after
+    if (oracle_loops) {
+        // Each loop edge's error against the truth, then the edge is replaced by the truth.
+        std::ofstream oracle_csv(output_dir / "loop_errors.csv");
+        oracle_csv << "from,to,inliers,trans_err_cm,rot_err_deg\n";
+        auto truth = [&](int from, int to) -> std::optional<rtvm::Pose> {
+            if (from >= static_cast<int>(keyframe_frame.size()) ||
+                to >= static_cast<int>(keyframe_frame.size())) return std::nullopt;
+            const auto& a = frames[keyframe_frame[from]].ground_truth;
+            const auto& b = frames[keyframe_frame[to]].ground_truth;
+            if (!a || !b) return std::nullopt;
+            return rtvm::relativePose(*a, *b);
+        };
+        for (const rtvm::LoopRecord& loop : vo.loops()) {
+            const std::optional<rtvm::Pose> t = truth(loop.from, loop.to);
+            if (!t) continue;
+            const rtvm::Pose err = t->inverse() * loop.measured;
+            oracle_csv << loop.from << ',' << loop.to << ',' << loop.inliers << ','
+                       << 100.0 * err.translation().norm() << ','
+                       << Eigen::AngleAxisd(err.rotation()).angle() * 180.0 / M_PI << '\n';
+        }
+        const int replaced = vo.replaceLoopMeasurements(truth);
+        std::cout << "Oracle: " << replaced << " of " << vo.loopEdges()
+                  << " loop edges replaced by the ground truth\n";
+    }
     if (vo.loopEdges() > 0) {
         std::cout << "Optimizing pose graph...\n";
         double ms_optimize = 0.0;

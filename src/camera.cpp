@@ -17,7 +17,9 @@ PinholeCamera::PinholeCamera(double fx_in, double fy_in, double cx_in, double cy
 // 3D point (X, Y, Z) -> pixel (u, v). Z must be > 0.
 PinholeCamera PinholeCamera::scaled(double scale) const {
     if (scale <= 0) throw std::invalid_argument("PinholeCamera::scaled: scale must be > 0");
-    return PinholeCamera(fx * scale, fy * scale, cx * scale, cy * scale, distortion);
+    PinholeCamera result(fx * scale, fy * scale, cx * scale, cy * scale, distortion);
+    result.depth_factor = depth_factor;
+    return result;
 }
 
 Eigen::Vector2d PinholeCamera::project(const Eigen::Vector3d& point) const{
@@ -54,9 +56,16 @@ PinholeCamera loadCameraFromYaml(const std::string& path) {
         }
     }
 
-    return PinholeCamera(config["fx"].as<double>(), config["fy"].as<double>(),
-                         config["cx"].as<double>(), config["cy"].as<double>(),
-                         distortion);
+    PinholeCamera camera(config["fx"].as<double>(), config["fy"].as<double>(),
+                         config["cx"].as<double>(), config["cy"].as<double>(), distortion);
+    // depth_factor is optional: missing means TUM's 5000 raw units per meter.
+    if (config["depth_factor"]) {
+        camera.depth_factor = config["depth_factor"].as<double>();
+        if (camera.depth_factor <= 0) {
+            throw std::invalid_argument("loadCameraFromYaml: depth_factor must be > 0");
+        }
+    }
+    return camera;
 }
 
 } // namespace rtvm

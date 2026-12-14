@@ -40,7 +40,7 @@ std::vector<DensePoint> DepthBackprojector::operator()(const cv::Mat& depth,
         const std::uint16_t raw = depth.at<std::uint16_t>(s.v, s.u);
         if (raw == 0) continue;                                   // no depth reading
         if (!mask.empty() && mask.at<std::uint8_t>(s.v, s.u) != 0) continue;
-        const double z = raw / 5000.0;                            // TUM: 5000 units = 1 m
+        const double z = raw / camera_.depth_factor;              // TUM: 5000 units = 1 m
         if (z > max_depth) continue;
         points.push_back({camera_.backproject(s.undistorted, z), color.at<cv::Vec3b>(s.v, s.u),
                           static_cast<std::uint16_t>(s.u), static_cast<std::uint16_t>(s.v)});

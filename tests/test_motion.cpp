@@ -94,3 +94,13 @@ TEST(MotionTest, RecoversMotionDespiteOutliers) {
 
     EXPECT_EQ(est.inliers.size(), 64u);
 }
+
+// depthAt divides the raw value by the camera's depth factor; 0 and outside pixels give nothing.
+TEST(MotionTest, DepthAtUsesDepthFactor) {
+    cv::Mat depth(4, 4, CV_16U, cv::Scalar(5155));
+    depth.at<std::uint16_t>(0, 0) = 0;
+    EXPECT_DOUBLE_EQ(*rtvm::depthAt(depth, {2.0f, 2.0f}, 5155.0), 1.0);
+    EXPECT_DOUBLE_EQ(*rtvm::depthAt(depth, {2.0f, 2.0f}, 5000.0), 5155.0 / 5000.0);
+    EXPECT_FALSE(rtvm::depthAt(depth, {0.0f, 0.0f}, 5000.0));
+    EXPECT_FALSE(rtvm::depthAt(depth, {9.0f, 2.0f}, 5000.0));
+}

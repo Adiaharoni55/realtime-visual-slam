@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include "rtvm/camera.hpp"
@@ -51,6 +53,22 @@ TEST(PinholeCameraTest, LoadsFromYaml) {
     EXPECT_NEAR(cam.cy, 255.3, 1e-9);
     EXPECT_NEAR(cam.distortion[0], 0.2624, 1e-9);
     EXPECT_NEAR(cam.distortion[4], 1.1633, 1e-9);
+    EXPECT_DOUBLE_EQ(cam.depth_factor, 5000.0);   // not in the file: TUM's default
+}
+
+// depth_factor is read when the file has it, and must be positive.
+TEST(PinholeCameraTest, LoadsDepthFactorFromYaml) {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path();
+    const std::filesystem::path good = dir / "rtvm_test_depth_factor.yaml";
+    const std::filesystem::path bad = dir / "rtvm_test_depth_factor_bad.yaml";
+    std::ofstream(good) << "fx: 500\nfy: 500\ncx: 320\ncy: 240\ndepth_factor: 5155\n";
+    std::ofstream(bad) << "fx: 500\nfy: 500\ncx: 320\ncy: 240\ndepth_factor: 0\n";
+
+    EXPECT_DOUBLE_EQ(rtvm::loadCameraFromYaml(good.string()).depth_factor, 5155.0);
+    EXPECT_THROW(rtvm::loadCameraFromYaml(bad.string()), std::invalid_argument);
+
+    std::filesystem::remove(good);
+    std::filesystem::remove(bad);
 }
 
 // Loading a file that doesn't exist throws instead of returning a broken camera.
@@ -69,6 +87,7 @@ TEST(PinholeCameraTest, ScaledCameraHalvesPixels) {
     EXPECT_DOUBLE_EQ(half.cx, 159.75);
     EXPECT_DOUBLE_EQ(half.cy, 119.75);
     EXPECT_EQ(half.distortion, cam.distortion);
+    EXPECT_DOUBLE_EQ(half.depth_factor, cam.depth_factor);
 
     const Eigen::Vector3d point(0.3, -0.2, 1.7);
     const Eigen::Vector2d full_pixel = cam.project(point);

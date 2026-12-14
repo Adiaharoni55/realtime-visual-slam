@@ -196,7 +196,7 @@ void VisualOdometry::setKeyframe(FrameFeatures&& features, const cv::Mat& depth,
         // becomes a new map point, placed in the world with this keyframe's pose.
         for (int k = 0; k < static_cast<int>(new_kf.map_point.size()); ++k) {
             if (new_kf.map_point[k] != -1) continue;       // linked in ①
-            const std::optional<double> d = depthAt(new_kf.depth, new_kf.features.keypoints[k].pt);
+            const std::optional<double> d = depthAt(new_kf.depth, new_kf.features.keypoints[k].pt, camera_.depth_factor);
             if (!d) continue;                              // no depth here: can't place it in 3D
             const Eigen::Vector3d X_cam = camera_.backproject(new_kf.undistorted[k], *d);
             new_kf.map_point[k] = static_cast<int>(map_points_.size());   // the new point's id
@@ -470,7 +470,7 @@ std::optional<LocalBaJob> VisualOdometry::makeBaJob() const {
             // RGB-D: the measured depth at this keypoint (raw pixel), 0 if there's no reading.
             // Read here, as a number: the depth image stays with the keyframe.
             const Keyframe& k = keyframes_[kf];
-            const double depth = depthAt(k.depth, k.features.keypoints[kp].pt).value_or(0.0);
+            const double depth = depthAt(k.depth, k.features.keypoints[kp].pt, camera_.depth_factor).value_or(0.0);
             job.observations.push_back({kf_to_ba.at(kf), j, k.undistorted[kp], depth});
         }
     }
@@ -640,6 +640,21 @@ void VisualOdometry::dropBadObservations(const std::vector<int>& point_ids) {
         }
         for (int kf : drop) removeObservation(m, kf);
     }
+}
+
+int VisualOdometry::replaceLoopMeasurements(
+    const std::function<std::optional<Pose>(int from, int to)>& truth) {
+    finish();   // the back-end thread must not touch the graph meanwhile
+    int replaced = 0;
+    for (int i = 0; i < graph_.numEdges(); ++i) {
+        const PoseGraph::Edge& e = graph_.edge(i);
+        if (!e.loop) continue;
+        if (const std::optional<Pose> t = truth(e.from, e.to)) {
+            graph_.setEdgeMeasurement(i, *t);
+            ++replaced;
+        }
+    }
+    return replaced;
 }
 
 } // namespace rtvm

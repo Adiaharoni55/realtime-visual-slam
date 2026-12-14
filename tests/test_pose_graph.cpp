@@ -158,3 +158,19 @@ TEST(PoseGraphTest, RefreshChainEdgesFollowsPoses) {
     EXPECT_TRUE(graph.edge(2).measured.isApprox(loop_measured, 1e-12));   // loop: unchanged
     EXPECT_THROW(graph.edge(3), std::out_of_range);
 }
+
+// setEdgeMeasurement overwrites one edge; refreshChainEdges leaves a loop edge's new value.
+TEST(PoseGraphTest, SetEdgeMeasurement) {
+    rtvm::PoseGraph graph;
+    graph.addNode(rtvm::Pose::Identity());
+    graph.addNode(rtvm::Pose::Identity());
+    graph.addEdge(0, 1, rtvm::Pose::Identity(), /*loop=*/true);
+    rtvm::Pose moved = rtvm::Pose::Identity();
+    moved.translation() = Eigen::Vector3d(0.5, 0.0, 0.0);
+
+    graph.setEdgeMeasurement(0, moved);
+    graph.refreshChainEdges();
+
+    EXPECT_TRUE(graph.edge(0).measured.isApprox(moved));
+    EXPECT_THROW(graph.setEdgeMeasurement(1, moved), std::out_of_range);
+}

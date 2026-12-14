@@ -35,15 +35,14 @@ PointCloud TumDepthSource::cloud(std::size_t i) const {
     PointCloud result;
     result.timestamp = frame.timestamp;
 
-    // TUM stores depth as an integer: 5000 = 1 meter, 0 = no measurement.
-    constexpr double kDepthScale = 5000.0;
+    // TUM stores depth as an integer: depth_factor (5000) = 1 meter, 0 = no measurement.
     for (int v = 0; v < depth.rows; v += stride_) {
         for (int u = 0; u < depth.cols; u += stride_) {
             std::uint16_t raw = depth.at<std::uint16_t>(v, u);
             if (raw == 0) {
                 continue;   // missing measurement
             }
-            double z = raw / kDepthScale;
+            double z = raw / camera_.depth_factor;
             result.points.push_back(camera_.backproject(Eigen::Vector2d(u, v), z));
         }
     }

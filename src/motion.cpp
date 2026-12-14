@@ -41,7 +41,7 @@ MotionEstimate estimateMotion(const FrameFeatures& a, const FrameFeatures& b,
         cv::Point2f pa = a.keypoints[m.queryIdx].pt;
         cv::Point2f pb = b.keypoints[m.trainIdx].pt;
 
-        const std::optional<double> d = depthAt(depth_a, pa);
+        const std::optional<double> d = depthAt(depth_a, pa, camera.depth_factor);
         if (!d) continue;               // outside the image or no depth reading
 
         pixels_a.push_back(pa);
@@ -121,7 +121,7 @@ std::vector<Eigen::Vector2d> undistortPixels(const std::vector<cv::Point2f>& pix
 
 // Depth in meters at a raw pixel of a 16-bit TUM depth image (5000 = 1 m),
 // or empty if the pixel is outside the image or has no reading (0).
-std::optional<double> depthAt(const cv::Mat& depth, const cv::Point2f& pixel) {
+std::optional<double> depthAt(const cv::Mat& depth, const cv::Point2f& pixel, double depth_factor) {
     int u = std::lround(pixel.x);
     int v = std::lround(pixel.y);
 
@@ -133,7 +133,7 @@ std::optional<double> depthAt(const cv::Mat& depth, const cv::Point2f& pixel) {
     if (raw == 0) {
         return std::nullopt;    // no depth measured at this pixel
     }
-    return raw / 5000.0;        // TUM: 5000 = 1 meter
+    return raw / depth_factor;  // TUM: 5000 = 1 meter
 }
 
 
