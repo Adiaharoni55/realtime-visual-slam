@@ -23,10 +23,6 @@
 // --gravity: take "up" from the sequence's accelerometer (accelerometer.txt, turned into camera
 //          axes with the camera yaml's R_cam_acc) instead of the cameras' average orientation,
 //          and fit the floor within 5 degrees of it instead of 20.
-// --level: with --gravity and --compare-poses, turn the compared map (about its cameras'
-//          centroid) so its gravity "up" matches the reference's: removes a constant tilt of
-//          the compared poses, not drift. (A map built alone needs no levelling: its own floor
-//          fit already sets its floor frame.)
 // --rrd:   with --grid, also save the map as a Rerun recording (needs RTVM_WITH_RERUN): the
 //          cloud, the label map on the floor, heights, walls, the path, and the 2D map.
 #include <algorithm>
@@ -68,7 +64,7 @@
 namespace {
 
 // --gravity: the floor normal may differ from gravity by at most this (20 with the cameras'
-// average up, which is tilted 12-15 degrees on handheld sequences).
+// average up, which is 15-44 degrees from vertical on the fr1 sequences).
 constexpr double kGravityFloorAngleDeg = 5.0;
 
 struct ColoredPoint {
@@ -109,7 +105,7 @@ void printUsage(const char* program) {
               << " [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]"
               << " [--segment <model.onnx>] [--label-examples <folder>]"
               << " [--compare-poses <file>] [--path x0 y0 x1 y1] [--robot-radius r]"
-              << " [--straighten] [--grid-scale N] [--rrd <file.rrd>] [--gravity] [--level]\n";
+              << " [--straighten] [--grid-scale N] [--rrd <file.rrd>] [--gravity]\n";
 }
 
 // Fits the floor to the points and prints the plane, or nothing if no floor is found.
@@ -873,7 +869,6 @@ int main(int argc, char** argv) {
     double robot_radius = 0.2;            // meters (a robot vacuum)
     std::string rrd_path;                 // empty = no Rerun recording
     bool use_gravity = false;             // --gravity: up from the accelerometer
-    bool level = false;                   // --level: level the compared map with gravity
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool takes_value =
@@ -904,7 +899,6 @@ int main(int argc, char** argv) {
         else if (arg == "--floor") floor = true;
         else if (arg == "--straighten") straighten = true;
         else if (arg == "--gravity") use_gravity = true;
-        else if (arg == "--level") level = true;
         else if (arg == "--grid") grid_path = argv[++i];
         else if (arg == "--segment") model_path = argv[++i];
         else if (arg == "--label-examples") examples_dir = argv[++i];
@@ -917,7 +911,6 @@ int main(int argc, char** argv) {
     if (positional.size() != 2 || every < 1 || step < 1 || max_depth <= 0.0 ||
         (!examples_dir.empty() && (grid_path.empty() || model_path.empty())) ||
         (!compare_path.empty() && grid_path.empty()) || (!rrd_path.empty() && grid_path.empty()) ||
-        (level && (!use_gravity || compare_path.empty())) ||
         robot_radius < 0.0 ||
         g_grid_scale < 1 || g_grid_scale > 20) {
         printUsage(argv[0]);
@@ -991,7 +984,6 @@ int main(int argc, char** argv) {
     std::vector<ColoredPoint> points;
     Eigen::Vector3d up_sum = Eigen::Vector3d::Zero();   // sum of the cameras' up in the world
     std::vector<Eigen::Vector3d> gravity_ups;           // --gravity: each frame's up in the world
-    std::vector<Eigen::Vector3d> compare_gravity_ups;   // the same with the compared poses
     std::vector<Eigen::Vector3d> cameras;       // each used frame's camera position (world)
     std::vector<std::size_t> frame_starts{0};   // frame f's points: [frame_starts[f], [f + 1])
     std::vector<Eigen::Vector3d> compare_positions;   // the same points with the compared poses
@@ -1060,7 +1052,6 @@ int main(int argc, char** argv) {
         if (gravity) {
             if (const auto up = gravity->upInCamera(frame.timestamp)) {
                 gravity_ups.push_back(pose->rotation() * *up);
-                if (compare_pose) compare_gravity_ups.push_back(compare_pose->rotation() * *up);
             }
         }
         cameras.push_back(pose->translation());
@@ -1138,23 +1129,6 @@ int main(int argc, char** argv) {
                       << " deg from the cameras' average up\n";
             up_hint = up->up;
             max_angle_deg = kGravityFloorAngleDeg;
-            if (level) {
-                const std::optional<rtvm::WorldUp> other = rtvm::combineWorldUp(compare_gravity_ups);
-                if (!other) {
-                    std::cerr << "--level: no compared frame has accelerometer data\n";
-                    return 1;
-                }
-                const Eigen::Matrix3d R = rtvm::levelRotation(other->up, up->up);
-                Eigen::Vector3d center = Eigen::Vector3d::Zero();
-                for (const Eigen::Vector3d& c : compare_cameras) center += c;
-                center /= static_cast<double>(compare_cameras.size());
-                for (auto* v : {&compare_positions, &compare_cameras}) {
-                    for (Eigen::Vector3d& p : *v) p = R * (p - center) + center;
-                }
-                std::cout << "Level: compared map turned by " << std::setprecision(2)
-                          << Eigen::AngleAxisd(R).angle() * 180.0 / EIGEN_PI
-                          << " deg (its gravity up onto the reference's)\n";
-            }
         }
         const std::optional<rtvm::Plane> plane =
             fitAndPrintFloor(positions, up_hint, max_angle_deg);

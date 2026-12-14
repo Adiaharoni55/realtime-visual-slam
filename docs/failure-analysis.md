@@ -312,7 +312,7 @@ fr1/room, the SLAM map (BA + loops, aligned with evo) against the reference map:
 - (a) passes: gravity is 0.27° from the ground-truth floor normal, and 0.85° with SLAM poses.
 - (b) passes, but the test can't tell the two apart: 200 of 200 with a 5° limit and a hint 0, 1 or 2° off, and also 200 of 200 with today's 20° limit and a hint 15° off.
 - (c) fails. With `--gravity` the fit picks the same floor plane, to the last digit, so the map is identical. The baseline had nothing to fix: since map-point reuse, the SLAM map is tilted only 0.42° (the plan's 1.6–2° was measured before it), and the desk gap is 0.5 cm.
-- `--level` also fails. It turns the SLAM map by 0.24° onto the reference's gravity up, but per-map gravity with SLAM poses is only accurate to a few tenths of a degree, the same size as the tilt. The height difference rises (5.7 → 6.1 cm) and free IoU drops. The walls look much better, but they're the unstable measure: fitted on shared 5 cm cells, and one fewer matched.
+- `--level` also fails. It turns the SLAM map by 0.24° onto the reference's gravity up, but per-map gravity with SLAM poses is only accurate to a few tenths of a degree, the same size as the tilt. The height difference rises (5.7 → 6.1 cm) and free IoU drops. The walls look much better, but they're the unstable measure: fitted on shared 5 cm cells, and one fewer matched. `--level` was removed (kept in tag `exp/gravity-level`).
 
 So the flag stays off by default.
 
@@ -345,7 +345,7 @@ The camera looks down at the desk, so the cameras' average up is 27–44° from 
 | fr2 trajectories 3–4% too large (section 13) | TUM's published fr2 depth correction (5000 × 1.031) in the camera config | Done |
 | fr1 scale error, different per sequence (section 13) | TUM's fr1 factor (1.035) tried on held-out fr1/desk2: worse on every fr1 sequence | Open |
 | Floor hint tilted 15–44° on handheld sequences (section 15) | gravity from the accelerometer (`--gravity`, fr1 only) | Done, off by default: same room map; finds the floor on fr1/xyz, desk and desk2, where it wasn't found |
-| A level map from gravity (section 15) | `--level`; a gravity constraint in the pose graph | `--level` tried: worse height difference; the pose-graph constraint isn't tried |
+| A level map from gravity (section 15) | `--level`; a gravity constraint in the pose graph | `--level` tried and removed (tag `exp/gravity-level`): worse height difference; the pose-graph constraint isn't tried |
 | Async BA less accurate than sync (section 14) | move keyframes made after a snapshot with the result (tag `exp/async-follow`): fr1/room worse. At a real 30 FPS the gap is gone on fr2, not on fr1 | Tried, removed; fr1 open |
 | Covisibility window for local BA (section 13) | tried (tag `exp/covis-ba`): no gain, also with true loop edges | Tried, removed |
 | Bad regions at depth edges (section 9) | test the hypothesis: mask the patch by hand vs. random patches | Planned |

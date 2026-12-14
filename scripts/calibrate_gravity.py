@@ -1,4 +1,4 @@
-"""Item 2 of the gravity plan: calibrate R_cam_acc (accelerometer axes -> camera axes) offline.
+"""Calibrate R_cam_acc (accelerometer -> camera axes) once, offline (failure analysis, sec. 15).
 
 Usage: python scripts/calibrate_gravity.py [--window 0.5] [--offset auto|<seconds>]
 

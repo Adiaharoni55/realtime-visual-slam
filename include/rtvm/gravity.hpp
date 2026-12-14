@@ -11,7 +11,7 @@ namespace rtvm {
 
 // Which way is "up" (opposite gravity)? Gravity fixes roll and pitch, never yaw.
 
-// One question: "which way is up in the camera at time t?" The floor fit and the map levelling
+// One question: "which way is up in the camera at time t?" The floor fit and anything later
 // ask only this, so they don't know which sensor answered (TUM's Kinect accelerometer here,
 // a phone's gravity vector later).
 class GravitySource {
@@ -39,8 +39,8 @@ struct AccelSample {
     Eigen::Vector3d acceleration = Eigen::Vector3d::Zero();
 };
 
-// Reads TUM's accelerometer.txt ("timestamp ax ay az", '#' comments). Throws if it can't be
-// opened or a line is malformed. An empty file gives no samples (fr3 has none).
+// Reads TUM's accelerometer.txt ("timestamp ax ay az", '#' comments), in file order. Throws
+// if it can't be opened or a line is malformed. An empty file gives no samples (fr3 has none).
 std::vector<AccelSample> readTumAccelerometer(const std::string& path);
 
 struct AccelGravityParams {
@@ -85,10 +85,5 @@ struct WorldUp {
 // Nothing if there are none (or they cancel out).
 std::optional<WorldUp> combineWorldUp(const std::vector<Eigen::Vector3d>& world_ups,
                                       double outlier_deg = 5.0);
-
-// The smallest rotation that turns measured_up into target_up (both need not be unit).
-// Applied to a whole map it removes a constant tilt (not drift that changes over time).
-Eigen::Matrix3d levelRotation(const Eigen::Vector3d& measured_up,
-                              const Eigen::Vector3d& target_up = Eigen::Vector3d::UnitZ());
 
 }  // namespace rtvm

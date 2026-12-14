@@ -1,4 +1,4 @@
-"""The gravity plan's map numbers for one or more runs of rtvm_export_cloud on fr1/room.
+"""Map numbers for runs of rtvm_export_cloud on fr1/room (failure analysis, section 15).
 
 Usage: python scripts/gravity_metrics.py <run folder> [<run folder> ...]
 

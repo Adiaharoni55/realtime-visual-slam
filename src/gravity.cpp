@@ -32,8 +32,6 @@ std::vector<AccelSample> readTumAccelerometer(const std::string& path) {
         }
         samples.push_back(s);
     }
-    std::sort(samples.begin(), samples.end(),
-              [](const AccelSample& a, const AccelSample& b) { return a.timestamp < b.timestamp; });
     return samples;
 }
 
@@ -41,6 +39,7 @@ AccelerometerGravity::AccelerometerGravity(std::vector<AccelSample> samples,
                                            const Eigen::Matrix3d& R_cam_acc,
                                            const AccelGravityParams& params)
     : R_cam_acc_(R_cam_acc), params_(params) {
+    // Sorted by time, for the window lookup.
     std::sort(samples.begin(), samples.end(),
               [](const AccelSample& a, const AccelSample& b) { return a.timestamp < b.timestamp; });
     for (const AccelSample& s : samples) {
@@ -114,11 +113,6 @@ std::optional<WorldUp> combineWorldUp(const std::vector<Eigen::Vector3d>& world_
         result.spread_deg = *mid;
     }
     return result;
-}
-
-Eigen::Matrix3d levelRotation(const Eigen::Vector3d& measured_up,
-                              const Eigen::Vector3d& target_up) {
-    return Eigen::Quaterniond::FromTwoVectors(measured_up, target_up).toRotationMatrix();
 }
 
 }  // namespace rtvm

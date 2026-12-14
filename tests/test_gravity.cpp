@@ -14,7 +14,8 @@ namespace {
 constexpr double kDegToRad = EIGEN_PI / 180.0;
 
 double angleDeg(const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
-    // atan2 rather than acos: acos cannot resolve angles below ~1e-6 deg (one rounding step in the dot).
+    // atan2 rather than acos: acos cannot resolve angles below ~1e-6 deg (one rounding step in
+    // the dot).
     return std::atan2(a.cross(b).norm(), a.dot(b)) / kDegToRad;
 }
 
@@ -44,8 +45,8 @@ TEST(ReadTumAccelerometer, ParsesSamplesAndSkipsComments) {
                                        "1.0 0.0 9.81 0.0\n");
     const auto samples = rtvm::readTumAccelerometer(path);
     ASSERT_EQ(samples.size(), 2u);
-    EXPECT_DOUBLE_EQ(samples[0].timestamp, 1.0);   // sorted by time
-    EXPECT_DOUBLE_EQ(samples[1].acceleration.y(), 9.8);
+    EXPECT_DOUBLE_EQ(samples[0].timestamp, 2.0);   // file order
+    EXPECT_DOUBLE_EQ(samples[0].acceleration.y(), 9.8);
 }
 
 TEST(ReadTumAccelerometer, EmptyFileGivesNoSamples) {   // fr3's files have only comments
@@ -75,7 +76,9 @@ TEST(AccelerometerGravity, RotatesIntoCameraAxes) {
 // Samples whose length is far from 9.81 (the hand accelerating) are dropped, not averaged in.
 TEST(AccelerometerGravity, DropsMotionSamples) {
     std::vector<rtvm::AccelSample> samples = steady(0.0, 1.0, {0.0, 9.81, 0.0});
-    for (double t = 0.4; t < 0.6; t += 0.005) samples.push_back({t, {6.0, 9.81, 0.0}});   // |a| 11.5
+    for (double t = 0.4; t < 0.6; t += 0.005) {
+        samples.push_back({t, {6.0, 9.81, 0.0}});   // |a| = 11.5
+    }
     const rtvm::AccelerometerGravity gravity(samples, Eigen::Matrix3d::Identity());
     EXPECT_EQ(gravity.keptSamples(), 201);
     EXPECT_LT(angleDeg(*gravity.upInCamera(0.5), {0.0, 1.0, 0.0}), 1e-6);
@@ -157,8 +160,9 @@ TEST(CombineWorldUp, RecoversUpFromRotatedCameras) {
 // A few frames far off (a hard shake) are left out of the second mean.
 TEST(CombineWorldUp, DropsOutliers) {
     std::vector<Eigen::Vector3d> ups(20, Eigen::Vector3d::UnitZ());
-    ups[3] = Eigen::AngleAxisd(30.0 * kDegToRad, Eigen::Vector3d::UnitX()) * Eigen::Vector3d::UnitZ();
-    ups[7] = Eigen::AngleAxisd(-25.0 * kDegToRad, Eigen::Vector3d::UnitY()) * Eigen::Vector3d::UnitZ();
+    const Eigen::Vector3d z = Eigen::Vector3d::UnitZ();
+    ups[3] = Eigen::AngleAxisd(30.0 * kDegToRad, Eigen::Vector3d::UnitX()) * z;
+    ups[7] = Eigen::AngleAxisd(-25.0 * kDegToRad, Eigen::Vector3d::UnitY()) * z;
     const auto result = rtvm::combineWorldUp(ups, 5.0);
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result->used, 18);
@@ -168,25 +172,4 @@ TEST(CombineWorldUp, DropsOutliers) {
 
 TEST(CombineWorldUp, NothingWithoutVectors) {
     EXPECT_FALSE(rtvm::combineWorldUp({}).has_value());
-}
-
-// ---- levelRotation ----
-
-// A map tilted by 2 degrees: the rotation from its measured up to z recovers the level map.
-TEST(LevelRotation, RecoversATiltedMap) {
-    const Eigen::Matrix3d tilt =
-        Eigen::AngleAxisd(2.0 * kDegToRad, Eigen::Vector3d(1, 1, 0).normalized()).toRotationMatrix();
-    const std::vector<Eigen::Vector3d> level{{0, 0, 0}, {3, 0, 0}, {0, 4, 0}, {2, 2, 0.75}};
-    const Eigen::Matrix3d R = rtvm::levelRotation(tilt * Eigen::Vector3d::UnitZ());
-    for (const Eigen::Vector3d& p : level) {
-        const Eigen::Vector3d back = R * (tilt * p);
-        EXPECT_NEAR(back.z(), p.z(), 1e-9);   // heights come back exactly
-        EXPECT_NEAR((back - p).norm(), 0.0, 1e-9);   // tilt about a horizontal axis: no yaw
-    }
-    EXPECT_NEAR(R.determinant(), 1.0, 1e-12);
-}
-
-TEST(LevelRotation, TurnsOntoAnyTarget) {
-    const Eigen::Vector3d from(0.1, -0.2, 3.0), to(0.0, 0.05, 1.0);
-    EXPECT_LT(angleDeg(rtvm::levelRotation(from, to) * from, to), 1e-9);
 }
