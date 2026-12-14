@@ -14,7 +14,8 @@ namespace {
 constexpr double kDegToRad = EIGEN_PI / 180.0;
 
 double angleDeg(const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
-    return std::acos(std::clamp(a.normalized().dot(b.normalized()), -1.0, 1.0)) / kDegToRad;
+    // atan2 rather than acos: acos cannot resolve angles below ~1e-6 deg (one rounding step in the dot).
+    return std::atan2(a.cross(b).norm(), a.dot(b)) / kDegToRad;
 }
 
 // Writes text to a file in the test's temporary folder and returns its path.
