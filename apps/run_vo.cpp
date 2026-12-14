@@ -485,7 +485,7 @@ int main(int argc, char** argv) {
             const rtvm::Pose err = t->inverse() * loop.measured;
             oracle_csv << loop.from << ',' << loop.to << ',' << loop.inliers << ','
                        << 100.0 * err.translation().norm() << ','
-                       << Eigen::AngleAxisd(err.rotation()).angle() * 180.0 / M_PI << '\n';
+                       << Eigen::AngleAxisd(err.rotation()).angle() * 180.0 / CV_PI << '\n';
         }
         const int replaced = vo.replaceLoopMeasurements(truth);
         std::cout << "Oracle: " << replaced << " of " << vo.loopEdges()
