@@ -3,18 +3,16 @@
 Usage: python scripts/async_ba_runs.py <setting> [--jobs N]
          setting: sync            BA on the tracking thread (the accuracy reference)
                   async           --pipeline --backend async (the real-time configuration)
-                  async_follow    the same with --ba-follow (keyframes made after a job's
-                                  snapshot move with its result)
                   async_rt        async with --realtime (a simulated 30 FPS camera: results
                                   arrive fewer frames late than when frames come as fast as
                                   tracking runs)
-                  async_follow_rt both
        python scripts/async_ba_runs.py --table
 
 BA + loop closure on fr2/desk, fr2/xyz, fr1/desk and fr1/room, --start 0..4. Async runs aren't
 deterministic, so each is one sample. Reports ATE (cm), rotation (deg), the BA result delay
 (frames after the job's keyframe), dropped jobs and, with --realtime, dropped camera frames.
 Results: output/async_ba/<setting>.csv
+The --ba-follow settings (async_follow, async_follow_rt) are in tag exp/async-follow.
 """
 import concurrent.futures
 import csv
@@ -36,9 +34,7 @@ ASYNC = ["--pipeline", "--backend", "async"]
 SETTINGS = {
     "sync": ["--ceres-threads", "1"],
     "async": ASYNC,
-    "async_follow": ASYNC + ["--ba-follow"],
     "async_rt": ASYNC + ["--realtime"],
-    "async_follow_rt": ASYNC + ["--ba-follow", "--realtime"],
 }
 STARTS = [0, 1, 2, 3, 4]
 OUT = "output/async_ba"

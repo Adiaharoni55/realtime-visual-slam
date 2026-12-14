@@ -1,6 +1,6 @@
 # Failure analysis
 
-Sections 1–5 cover the visual odometry, section 6 the backend, sections 7–9 loop closure and dynamic scenes, section 10 the occupancy map, section 11 the difference between Linux and macOS, section 12 the map-reuse stages that didn't help, and section 13 the search for the largest remaining error: a covisibility window for BA (no gain), an oracle test of the loop edges, and the fr2 depth scale.
+Sections 1–5 cover the visual odometry, section 6 the backend, sections 7–9 loop closure and dynamic scenes, section 10 the occupancy map, section 11 the difference between Linux and macOS, section 12 the map-reuse stages that didn't help, and section 13 the search for the largest remaining error: a covisibility window for BA (no gain), an oracle test of the loop edges, and the fr2 depth scale; section 14 why async BA was less accurate than sync (the result delay).
 
 Frame-to-keyframe RGB-D visual odometry: ORB features, PnP + RANSAC on depth-backprojected points, and a new keyframe after 0.05 m, 5° or fewer than 100 inliers. No backend optimization yet. Evaluated with [evo](https://github.com/MichaelGrupp/evo) (`--align`; RPE over 1-second windows, all pairs).
 
@@ -252,9 +252,32 @@ On fr2, every trajectory is 3–4% too large. TUM's documentation (file_formats,
 
 On held-out fr2/xyz the error drops 2.9×. The ATE with scale aligned hardly changes (0.47 → 0.45 cm), so the whole gain is the scale: a calibration fix, not a better algorithm. One cost: rotation error on fr2/xyz with loops goes from 1.59° to 1.71° (std 0.08°).
 
-**fr1 stays at 5000.** Its sequences want different factors (1.02 on fr1/xyz and fr1/desk, 1.05 on fr1/room), and in the opposite direction from TUM's fr1 factor, so there is no defensible constant: a known limitation, not something to tune on these sequences.
+**fr1 stays at 5000.** Its sequences want different factors (1.02 on fr1/xyz and fr1/desk, 1.05 on fr1/room), and in the opposite direction from TUM's fr1 factor, so there is no defensible constant: a known limitation, not something to tune on these sequences. TUM's fr1 factor was still measured (5000 × 1.035 = 5175), judged on fr1/desk2, which wasn't used before. BA + loops, mean ± std over 5 runs:
+
+| Sequence | ATE with 5000 | ATE with 5175 | Scale |
+| --- | --- | --- | --- |
+| fr1/desk2 (held out) | **4.53 ± 0.10** | 6.66 ± 0.09 | 1.023 → 1.059 |
+| fr1/xyz | **1.40 ± 0.02** | 1.62 ± 0.04 | 1.026 → 1.057 |
+| fr1/desk | **2.97 ± 0.02** | 5.10 ± 0.03 | 1.020 → 1.056 |
+| fr1/room | **6.90 ± 0.02** | 9.76 ± 0.03 | 1.052 → 1.090 |
+
+It makes every fr1 sequence worse: fr1 trajectories are already too small, and the factor shrinks them further (the scale error doubles). So the fr1 data isn't pre-scaled the way fr2 is missing its factor; the fr1 scale error remains a measured limitation.
 
 **What it says about sections 6 and 12.** On fr2/desk, much of what looked like drift (section 5) and like BA and loop closure working against each other (section 6) was a 3% scale error that no back end can remove. Improvements to BA were measured against an error budget dominated by the sensor.
+
+## 14. Async BA: the delay, not the method, costs accuracy
+
+After the fr2 depth correction, the real-time configuration (pipeline + async BA) gave 2.3–2.9 cm on fr2/desk against 1.9 cm sequential. Two suspects: keyframes made after a BA job's snapshot don't move when its result arrives, and results arrive late. Each was given a setting; BA + loops, 5 runs (async runs aren't deterministic), ATE in cm:
+
+| Sequence | sync | async | async + follow | async, 30 FPS camera | 30 FPS camera + follow |
+| --- | --- | --- | --- | --- | --- |
+| fr2/desk | 1.89 ± 0.01 | 2.92 ± 0.07 | 1.94 ± 0.03 | **1.89 ± 0.01** | 1.89 ± 0.01 |
+| fr2/xyz | 0.46 ± 0.02 | 0.46 ± 0.02 | 0.46 ± 0.02 | 0.46 ± 0.02 | 0.46 ± 0.02 |
+| fr1/desk | 2.97 ± 0.02 | 4.04 ± 0.30 | 4.05 ± 0.26 | 3.19 ± 0.04 | 3.17 ± 0.03 |
+| fr1/room | 6.90 ± 0.02 | 9.85 ± 0.81 | 12.85 ± 1.65 | 8.19 ± 0.29 | 7.22 ± 0.94 |
+| Result delay | 0 | 21–27 frames | 22–27 frames | 4–5 frames | 4–5 frames |
+
+"Follow" (tag `exp/async-follow`) moves those keyframes and their new points rigidly with the job's newest keyframe, as the current pose already does. It fixed fr2/desk but made fr1/room much worse (9.85 → 12.85 cm), so it fails the rule and was removed. The delay explains the gap: the benchmark feeds frames as fast as tracking runs (118 FPS), so each result lands about 26 frames late and many jobs are dropped (219 on fr2/desk). With the simulated 30 FPS camera (`--realtime`), results land 4–5 frames late, and fr2/desk and fr2/xyz match sequential exactly. On fr1, where the camera moves faster, a gap remains even at 30 FPS (fr1/desk 3.19 vs. 2.97 cm, fr1/room 8.19 vs. 6.90 cm).
 
 ## Next steps
 
@@ -270,7 +293,8 @@ On held-out fr2/xyz the error drops 2.9×. The ATE with scale aligned hardly cha
 | Merged map points + full BA after loops; per-frame refinement on the local map (section 12) | tried (tag `exp/map-reuse-bc`): C worse on fr2/desk, B unstable | Tried, removed |
 | Failures while facing the ceiling: too little valid depth (section 9) | keep the motion through failed frames instead of losing it | Planned |
 | fr2 trajectories 3–4% too large (section 13) | TUM's published fr2 depth correction (5000 × 1.031) in the camera config | Done |
-| fr1 scale error, different per sequence (section 13) | none found that isn't fitted on the test sequences | Open |
+| fr1 scale error, different per sequence (section 13) | TUM's fr1 factor (1.035) tried on held-out fr1/desk2: worse on every fr1 sequence | Open |
+| Async BA less accurate than sync (section 14) | move keyframes made after a snapshot with the result (tag `exp/async-follow`): fr1/room worse. At a real 30 FPS the gap is gone on fr2, not on fr1 | Tried, removed; fr1 open |
 | Covisibility window for local BA (section 13) | tried (tag `exp/covis-ba`): no gain, also with true loop edges | Tried, removed |
 | Bad regions at depth edges (section 9) | test the hypothesis: mask the patch by hand vs. random patches | Planned |
 | Desk chosen as the floor; desks erased by rays; one-frame labels (section 10) | slab per plane, more RANSAC tries; one update per cell per frame; one vote per cell per frame | Done (v0.4) |

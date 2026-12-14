@@ -31,7 +31,7 @@ void printUsage(const char* program) {
     std::cerr << "Usage: " << program
               << " <TUM folder> <camera yaml>"
               << " [max_translation_m] [max_rotation_deg] [min_inliers]"
-              << " [--vocab <file>] [--ba] [--backend sync|async] [--ba-follow]"
+              << " [--vocab <file>] [--ba] [--backend sync|async]"
               << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--viz-light]"
               << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]"
               << " [--pipeline] [--queue-size <n>] [--max-frames <n>] [--realtime]"
@@ -87,8 +87,6 @@ int main(int argc, char** argv) {
     bool realtime = false;    // --realtime: a simulated camera. Frames arrive at their dataset
                               // timestamps (30 FPS), and a frame that finds the next queue full
                               // replaces the one waiting there (drop oldest). Implies --pipeline.
-    // --ba-follow: async BA moves keyframes made after its snapshot along with the result.
-    bool ba_follow = false;
     bool async_ba = false;    // --backend async: local BA on a back-end thread (with --ba);
                               // sync (default): inside track(), which waits for it
     // --map-reuse: new keyframes re-find the local map's points (more observations per point,
@@ -147,8 +145,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
             async_ba = mode == "async";
-        } else if (arg == "--ba-follow") {
-            ba_follow = true;
         } else if (arg == "--map-reuse") {
             map_reuse = true;
         } else if (arg == "--no-map-reuse") {
@@ -214,7 +210,6 @@ int main(int argc, char** argv) {
     params.ceres_threads = ceres_threads;
     params.async_ba = async_ba;
     params.reuse_map_points = map_reuse;
-    params.ba_follow_new_keyframes = ba_follow;
     if (cv_threads >= 0) cv::setNumThreads(cv_threads);   // 0 or 1: OpenCV runs single-threaded
 
     std::cout << "Threads: Ceres " << ceres_threads << ", ONNX Runtime "

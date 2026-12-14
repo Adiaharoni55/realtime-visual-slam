@@ -202,47 +202,6 @@ TEST(VisualOdometryAsyncBaTest, SameTrajectoryAsSyncAfterFinish) {
     EXPECT_NEAR(a.back().translation().x(), 39 * 8 / 525.0, 0.01);
 }
 
-// ba_follow_new_keyframes only acts on keyframes newer than a job: there are none in sync mode.
-TEST(VisualOdometryAsyncBaTest, FollowChangesNothingInSync) {
-    const rtvm::PinholeCamera camera(525.0, 525.0, 319.5, 239.5);
-    rtvm::VoParams follow_params = baParams(false);
-    follow_params.ba_follow_new_keyframes = true;
-    rtvm::VisualOdometry plain(camera, baParams(false));
-    rtvm::VisualOdometry follow(camera, follow_params);
-    for (const cv::Mat& gray : slidingFrames(40)) {
-        plain.track(gray, flatDepth());
-        follow.track(gray, flatDepth());
-    }
-    ASSERT_GT(plain.baRuns(), 0);
-    const std::vector<rtvm::Pose> a = plain.trajectory();
-    const std::vector<rtvm::Pose> b = follow.trajectory();
-    ASSERT_EQ(a.size(), b.size());
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        EXPECT_TRUE(a[i].matrix() == b[i].matrix()) << "frame " << i;
-    }
-}
-
-// Async with keyframes following the results: still ends where sync does.
-TEST(VisualOdometryAsyncBaTest, FollowSameTrajectoryAsSync) {
-    const rtvm::PinholeCamera camera(525.0, 525.0, 319.5, 239.5);
-    rtvm::VoParams follow_params = baParams(true);
-    follow_params.ba_follow_new_keyframes = true;
-    rtvm::VisualOdometry sync(camera, baParams(false));
-    rtvm::VisualOdometry async(camera, follow_params);
-    for (const cv::Mat& gray : slidingFrames(40)) {
-        sync.track(gray, flatDepth());
-        async.track(gray, flatDepth());
-    }
-    async.finish();
-    ASSERT_GT(async.baRuns(), 0);
-    const std::vector<rtvm::Pose> a = async.trajectory();
-    const std::vector<rtvm::Pose> s = sync.trajectory();
-    ASSERT_EQ(a.size(), s.size());
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        EXPECT_LT((a[i].translation() - s[i].translation()).norm(), 0.005) << "frame " << i;
-    }
-}
-
 TEST(VisualOdometryAsyncBaTest, DestroyedWithoutFinishDoesNotHang) {
     // The destructor must stop the back end even when a job is waiting or being solved.
     const std::vector<cv::Mat> frames = slidingFrames(20);
