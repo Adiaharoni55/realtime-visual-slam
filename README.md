@@ -32,7 +32,7 @@ A real-time C++17 SLAM system that tracks an RGB-D camera and maps a room, the w
 | Map-point reuse (fr1/room, BA + loop closure) | ATE 9.3 → 6.9 cm, rotation 4.8° → 2.6° |
 | Person masking (fr3/walking_xyz) | 2× the correct loops (12 → 23, none wrong); ATE not reliably better |
 | Room map vs. motion-capture map (fr1/room) | Occupied cells IoU 0.96 within 5 cm (0.91 before map-point reuse) |
-| Real time (fr2/desk, BA + loop closure) | 37 → 118 FPS, worst pause 218 → 30 ms, 0 frames over 33 ms |
+| Real time (fr2/desk, BA + loop closure) | 38 → 118 FPS, worst pause 222 → 16 ms, 0 frames over 33 ms |
 | With masking, simulated 30 FPS camera (fr3) | 23 FPS tracked, 21% of frames dropped, 87 ms latency |
 | Tested | 187 unit tests; CI on Linux, macOS and Windows, plus ThreadSanitizer; a Docker image that runs the tracking table |
 
@@ -235,18 +235,18 @@ The dense map grows live: each keyframe adds a patch of its depth image (every 1
 
 ### Real-time performance
 
-Median of 5 runs on AC power (ATE: mean ± std; fr2 measured before the depth correction). fr2/desk with BA and loop closure; fr3/walking_xyz with loop closure and masking. "Pose gap" is the time between two consecutive poses: the pause a robot would see.
+Median of 5 runs on AC power (ATE: mean ± std). fr2/desk with BA and loop closure; fr3/walking_xyz with loop closure and masking. "Pose gap" is the time between two consecutive poses: the pause a robot would see.
 
 | Config | Throughput | Latency mean / p95 | Pose gap p95 / worst | Frames > 33 ms | Frames dropped | ATE | Peak memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| fr2: sequential | 36.6 FPS | 27 / 114 ms | 114 / 218 ms | 372 of 2965 | – | 5.76 cm | 411 MB |
-| fr2: pipeline | 50.2 FPS | 99 / 197 ms | 108 / 205 ms | 370 of 2965 | – | 5.76 cm | 446 MB |
-| fr2: async BA | 64.9 FPS | 15 / 19 ms | 19 / 33 ms | 0 of 2965 | – | 5.38 ± 0.14 cm | 455 MB |
-| fr2: pipeline + async BA | **118.2 FPS** | 42 / 49 ms | **12 / 30 ms** | **0 of 2965** | – | 4.80 ± 0.14 cm | 465 MB |
+| fr2: sequential | 37.6 FPS | 27 / 112 ms | 112 / 222 ms | 362 of 2965 | – | 1.89 cm | 459 MB |
+| fr2: pipeline | 49.8 FPS | 100 / 199 ms | 108 / 240 ms | 362 of 2965 | – | 1.89 cm | 467 MB |
+| fr2: async BA | 64.6 FPS | 15 / 19 ms | 19 / 23 ms | 0 of 2965 | – | 2.28 ± 0.05 cm | 477 MB |
+| fr2: pipeline + async BA | **118.1 FPS** | 42 / 49 ms | **12 / 16 ms** | **0 of 2965** | – | 2.94 ± 0.14 cm | 478 MB |
 | fr3 + mask: sequential | 15.3 FPS | 65 / 71 ms | 71 / 114 ms | 827 of 827 | – | 15.85 cm | 600 MB |
 | fr3 + mask: simulated 30 FPS camera | 22.5 FPS | 87 / 106 ms | 56 / 98 ms | 639 of 652 | 21.2% | 12.30 ± 2.53 cm | 558 MB |
 
-Each frame moves through the pipeline's threads and is never shared; bundle adjustment works on a copy of its window in the background, so the only locks are inside the queues. Without map-point reuse, all threaded modes stay within 0.1 mm ATE of the single-threaded code. With it, async BA lands each result a few frames later, so the next keyframes re-find slightly different points, and ATE varies between runs (here 4.8–5.4 cm against 5.76 cm sequential). The pipeline raises throughput, but on its own it also raises latency (frames wait in full queues: Little's law); what removed the pauses was moving bundle adjustment off the tracking thread. With masking, segmentation can't keep up with 30 FPS: the simulated camera drops 21% of frames, with no accuracy loss observed (ATE stays within this sequence's known 9–16 cm spread). Details: [design](docs/design.md).
+Each frame moves through the pipeline's threads and is never shared; bundle adjustment works on a copy of its window in the background, so the only locks are inside the queues. Without map-point reuse, all threaded modes stay within 0.1 mm ATE of the single-threaded code. With it, async BA lands each result a few frames later, so the next keyframes re-find slightly different points, and ATE varies between runs. It's also worse than sequential here (2.3–2.9 cm against 1.9 cm); before the fr2 depth correction it was slightly better (4.8–5.4 against 5.8 cm), so the delay costs accuracy once the scale error no longer dominates. The pipeline raises throughput, but on its own it also raises latency (frames wait in full queues: Little's law); what removed the pauses was moving bundle adjustment off the tracking thread. With masking, segmentation can't keep up with 30 FPS: the simulated camera drops 21% of frames, with no accuracy loss observed (ATE stays within this sequence's known 9–16 cm spread). Details: [design](docs/design.md).
 
 ### Reproducibility
 
@@ -258,6 +258,7 @@ The Docker image runs the tracking table's configurations on Linux with one comm
 - **Masking isn't real-time on a CPU:** segmentation (~43 ms) can't keep up with 30 FPS, so 21% of frames are dropped.
 - **Masking doesn't reliably improve ATE,** though it doubles the correct loops; most failures on walking_xyz happen while the camera faces the ceiling.
 - **BA + loop closure** is worse than BA alone on fr3/structure_texture_far: its loop edges are imprecise, and pose-graph edges are weighted equally, not by their uncertainty.
+- **Real time costs accuracy on fr2/desk:** async BA (needed for 0 frames over 33 ms) gives 2.3–2.9 cm against 1.9 cm sequential, because BA results land a few frames late.
 - **fr1 has a scale error too** (trajectories 1–5% too small), but a different one per sequence, so it isn't corrected.
 - **Single runs differ between Linux and macOS:** by up to 0.7 cm with loop closure, more for odometry alone.
 - **The map is compared with a reference map, not ground truth:** the reference uses the motion-capture poses and the same mapping code.
