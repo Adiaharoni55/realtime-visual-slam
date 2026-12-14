@@ -28,7 +28,7 @@ A handheld camera circles a desk (TUM fr2/desk, 2,965 frames).
 - **Plots:** inliers per frame, position error, processing time per frame.
 - **Look at playback ~2550–2700.** The camera returns to its start, a loop closure is found
   (yellow line) and the pose graph is optimized: the path slides onto the ground truth, and
-  the error drops from about 16 cm to 1.5 cm. The faded blue line is the path before the
+  the error drops from about 11 cm to 1 cm. The faded blue line is the path before the
   correction. Watch the desk: before the snap its edges are doubled (the drifted patches
   don't line up with the first ones); during the snap they slide together.
 - The straight gray segment on the right is a gap in the motion-capture data, not the
