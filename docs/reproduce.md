@@ -35,6 +35,7 @@ mv trajectory.tum output/trajectory_aligned.tum   # SLAM poses in the ground-tru
 rm groundtruth.tum                                # evo also saves the reference
 # Map from motion-capture poses vs. SLAM poses: IoU, walls, labels, heights (output/compare/)
 ./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
+    --poses data/rgbd_dataset_freiburg1_room/groundtruth.txt \
     --compare-poses output/trajectory_aligned.tum --out output/compare
 # The README's map image, from SLAM's own poses (the raw trajectory, not the aligned one):
 # labels, walls and an A* path for a 0.14 m robot. Start and goal are floor coordinates.
@@ -49,9 +50,11 @@ cp output/map_slam/map_path.png docs/images/fr1_room_map.png
 
 ```bash
 python3 scripts/calibrate_gravity.py        # R_cam_acc (in configs/tum_fr1.yaml) and its error
-# The floor on a desk sequence: found with gravity (the default), not found without it
-./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_desk configs/tum_fr1.yaml --out output/fr1_desk
-./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_desk configs/tum_fr1.yaml --no-gravity --out output/fr1_desk_hint
+# The floor on a desk sequence (measured on the motion-capture poses): found with gravity
+# (the default), not found without it
+GT=data/rgbd_dataset_freiburg1_desk/groundtruth.txt
+./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_desk configs/tum_fr1.yaml --poses $GT --out output/fr1_desk
+./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_desk configs/tum_fr1.yaml --poses $GT --no-gravity --out output/fr1_desk_hint
 # The 200-seed floor test
 ./build/release/tests/rtvm_tests --gtest_also_run_disabled_tests --gtest_filter='*NoisyFloorSeedSweep'
 ```

@@ -139,9 +139,13 @@ int main(int argc, char** argv) {
                                      : "off (" + vocab_path.string() + " not found)")
               << "\nMasking people: " << (mask ? "on" : "off") << '\n';
 
+    // Ground truth isn't needed: if the sequence has it, the viewer shows it for comparison.
+    const std::string truth_path = dir + "/groundtruth.txt";
     auto frames = rtvm::associateTum(rtvm::readTumFileList(dir + "/rgb.txt"),
                                      rtvm::readTumFileList(dir + "/depth.txt"),
-                                     rtvm::readTumGroundTruth(dir + "/groundtruth.txt"));
+                                     std::filesystem::exists(truth_path)
+                                         ? rtvm::readTumGroundTruth(truth_path)
+                                         : std::vector<rtvm::TimedPose>{});
     // A later start gives different keyframes on almost the same data: repeated runs with
     // start 0..4 show how much the results vary by chance.
     if (start_frame < 0 || start_frame >= static_cast<int>(frames.size())) {

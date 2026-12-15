@@ -75,11 +75,11 @@ std::optional<rtvm::Pose> closestPose(const std::vector<rtvm::TimedPose>& poses,
 
 void printUsage(const char* program) {
     std::cerr << "Usage: " << program << " <TUM folder> <camera yaml> [options]\n"
-              << "By default: ground-truth poses; up from gravity when the camera yaml has\n"
+              << "By default: SLAM's poses (output/trajectory.txt, from rtvm_run_vo); up from gravity when the camera yaml has\n"
               << "R_cam_acc and the sequence has accelerometer.txt; furniture labels when\n"
               << "<models>/deeplabv3_mobilenet.onnx exists; the map turned so the walls run along\n"
               << "x and y; a path from the first camera to the farthest free cell. Options:\n"
-              << "  --poses <file>          build the map from these poses (e.g. SLAM's)\n"
+              << "  --poses <file>          other poses (e.g. <TUM folder>/groundtruth.txt)\n"
               << "  --compare-poses <file>  also build it from these poses, compare the two\n"
               << "  --path x0 y0 x1 y1      plan the path between these floor points (meters)\n"
               << "  --robot-radius <m>      the robot's radius (default 0.2)\n"
@@ -664,7 +664,7 @@ std::optional<rtvm::OccupancyGrid> compareMaps(
 
 int main(int argc, char** argv) {
     std::vector<std::string> positional;   // <TUM folder> <camera yaml>
-    std::string poses_path;                // --poses: empty = ground truth
+    std::string poses_path = "output/trajectory.txt";   // --poses: SLAM's, from rtvm_run_vo
     std::string compare_path;              // --compare-poses: empty = no second map
     std::optional<Eigen::Vector4d> path_ends;   // --path x0 y0 x1 y1
     double robot_radius = 0.2;             // --robot-radius: meters (a robot vacuum)
@@ -735,22 +735,22 @@ int main(int argc, char** argv) {
             if (accel->keptSamples() > 0) gravity = std::move(accel);
         }
     }
-    // With --poses, groundtruth.txt is not read at all: the cloud comes from the RGB-D images
-    // and the given poses only (e.g. SLAM's trajectory.txt, in SLAM's own frame).
-    const auto frames = rtvm::associateTum(
-        rtvm::readTumFileList(dir + "/rgb.txt"), rtvm::readTumFileList(dir + "/depth.txt"),
-        poses_path.empty() ? rtvm::readTumGroundTruth(dir + "/groundtruth.txt")
-                           : std::vector<rtvm::TimedPose>{});
-
-    // Poses from a trajectory file (same format as groundtruth.txt), if given.
-    std::vector<rtvm::TimedPose> trajectory;
-    if (!poses_path.empty()) trajectory = rtvm::readTumGroundTruth(poses_path);
+    // The map comes from the RGB-D images and these poses only: ground truth is used only if
+    // it's given here (--poses <TUM folder>/groundtruth.txt, the reference map).
+    if (!std::filesystem::exists(poses_path)) {
+        std::cerr << "No poses: " << poses_path << " not found. Run rtvm_run_vo on this sequence"
+                  << " first, or give --poses <file>.\n";
+        return 1;
+    }
+    const auto frames = rtvm::associateTum(rtvm::readTumFileList(dir + "/rgb.txt"),
+                                           rtvm::readTumFileList(dir + "/depth.txt"), {});
+    const std::vector<rtvm::TimedPose> trajectory = rtvm::readTumGroundTruth(poses_path);
     std::vector<rtvm::TimedPose> compare_trajectory;
     if (!compare_path.empty()) {
         compare_trajectory = rtvm::readTumGroundTruth(compare_path);
         std::cout << "Compared poses: " << compare_path << '\n';
     }
-    std::cout << "Poses: " << (poses_path.empty() ? "ground truth" : poses_path) << '\n'
+    std::cout << "Poses: " << poses_path << '\n'
               << "Up from: " << (gravity ? "gravity (accelerometer)" : "camera hint") << '\n'
               << "Labels: "
               << (labels ? "on (" + model_path.string() + ")"
@@ -779,9 +779,8 @@ int main(int argc, char** argv) {
     for (std::size_t i = 0; i < frames.size(); i += kEvery) {
         const rtvm::Frame& frame = frames[i];
 
-        const std::optional<rtvm::Pose> pose =
-            poses_path.empty() ? frame.ground_truth : closestPose(trajectory, frame.timestamp);
-        if (!pose) continue;   // no pose for this frame (e.g. a ground-truth gap)
+        const std::optional<rtvm::Pose> pose = closestPose(trajectory, frame.timestamp);
+        if (!pose) continue;   // no pose for this frame (e.g. dropped, or a ground-truth gap)
         // Comparing: use only frames both pose sets have, so the maps differ only in the poses.
         std::optional<rtvm::Pose> compare_pose;
         if (!compare_path.empty()) {

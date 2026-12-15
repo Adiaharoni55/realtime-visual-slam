@@ -113,18 +113,19 @@ The camera file matches the sequence: `configs/tum_fr1.yaml`, `tum_fr2.yaml` or 
 
 ### Room map: `rtvm_export_cloud`
 
-Builds the top-down occupancy map of a room from the depth images and the camera poses. The example needs the fr1/room sequence:
+Builds the top-down occupancy map of a room from the depth images and SLAM's camera poses, so run `rtvm_run_vo` on the sequence first. The example needs the fr1/room sequence:
 
 ```bash
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml
 ./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
-    --robot-radius 0.14 --path -1.05 0.63 1.4 -0.7
+    --robot-radius 0.14 --path 2.6 0.1 -0.2 2.6
 ```
 
-By default it uses the sequence's motion-capture poses, finds the floor with gravity from the accelerometer (when the camera file has `R_cam_acc` and the sequence has `accelerometer.txt`: fr1), labels the furniture (when `models/deeplabv3_mobilenet.onnx` is there), turns the map so the walls run along the image axes, and plans a path from the first camera position to the farthest free cell. It writes `output/map/`: the map images (`map*.png`: grid, heights, labels, walls, path) and the colored point cloud (`cloud.ply`).
+Like `rtvm_run_vo`, it never needs ground truth. By default it uses SLAM's poses (`output/trajectory.txt`), finds the floor with gravity from the accelerometer (when the camera file has `R_cam_acc` and the sequence has `accelerometer.txt`: fr1), labels the furniture (when `models/deeplabv3_mobilenet.onnx` is there), turns the map so the walls run along the image axes, and plans a path from the first camera position to the farthest free cell. It writes `output/map/`: the map images (`map*.png`: grid, heights, labels, walls, path) and the colored point cloud (`cloud.ply`).
 
 | Option | What it does | When to use it |
 | --- | --- | --- |
-| `--poses <file>` | Builds the map from these poses (e.g. SLAM's `output/trajectory.txt`) instead | The map a robot would actually build |
+| `--poses <file>` | Builds the map from these poses instead (any TUM-format trajectory) | Another run's trajectory, or `<TUM folder>/groundtruth.txt` for the reference map |
 | `--compare-poses <file>` | Also builds the map from these poses, on the same grid and floor, and compares the two (IoU, heights, walls) | To measure what SLAM's pose errors do to the map ([docs/reproduce.md](docs/reproduce.md#occupancy-map)) |
 | `--path x0 y0 x1 y1`, `--robot-radius <m>` | The path's start and goal on the floor (meters), and the robot's radius (default 0.2) | Planning a specific route |
 | `--rrd <file>` | Also saves the map in 3D as a Rerun recording | To look around the room |
