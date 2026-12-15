@@ -16,15 +16,15 @@ flowchart LR
         T --> R["Rerun logging"]
     end
     subgraph offline["Offline: rtvm_export_cloud"]
-        P["poses + depth"] --> F["floor plane"] --> G["occupancy grid"]
+        P["poses + depth"] --> F["floor plane<br/>(gravity)"] --> G["occupancy grid"]
         G --> W["labels, walls"] --> A["A* path"]
     end
     PG -->|trajectory| P
 ```
 
-With the viewer on, a copy of the pose graph is also optimized at each loop, for display only; tracking doesn't use it.
+With the viewer on, a copy of the pose graph is also optimized at each loop, for display only; tracking doesn't use it. The viewer also segments each keyframe (when the model is there), so people never enter its dense map.
 
-Without `--realtime`, the same stages run one after another on the main thread. The pipeline gives byte-identical results; async BA stays within 0.1 mm ATE.
+Without `--realtime`, the same stages run one after another on the main thread. The pipeline alone gives byte-identical results; async BA doesn't, because each result lands a few frames late ([Real-time](results.md#real-time-performance)).
 
 ## Modules
 
@@ -38,7 +38,8 @@ Without `--realtime`, the same stages run one after another on the main thread. 
 | BA | Local bundle adjustment over the newest 10 keyframes (reprojection + depth residuals, Huber) | `BundleAdjuster`, `LocalBaJob` |
 | pose graph | SE(3) pose graph over keyframes: odometry and loop edges | `PoseGraph` |
 | loop detector + vocabulary | DBoW2 bag-of-words place recognition, PnP verification, consistency check against odometry; own vocabulary trainer and binary format | `LoopDetector`, `OrbVocabulary` |
-| segmentation | DeepLabV3-MobileNetV3 in ONNX Runtime: a person mask for tracking, a class map for the map | `PersonSegmenter` |
+| segmentation | DeepLabV3-MobileNetV3 in ONNX Runtime: a person mask for tracking and the dense map, a class map for the room map | `PersonSegmenter` |
+| gravity | "Up" from the accelerometer (fr1): per-frame gravity in the camera, combined into one world up for the floor fit | `GravitySource`, `AccelerometerGravity` |
 | mapping | Floor plane (sequential RANSAC), log-odds occupancy grid with ray casting, labels, heights, Manhattan walls | `Plane`, `OccupancyGrid`, `WallSegment` |
 | planning | A\* on the grid with the robot's radius inflated; clearance, widest path, narrowest point | `planPath`, `inflate`, `Bottleneck` |
 | pipeline / queue | Bounded blocking queue (`pop`, `tryPop`, `pushDropOldest`); a 3-stage pipeline that stops cleanly on errors | `BoundedQueue<T>`, `runPipeline` |
@@ -49,13 +50,13 @@ Without `--realtime`, the same stages run one after another on the main thread. 
 | Decision | Why | Evidence |
 | --- | --- | --- |
 | **Frame-to-keyframe tracking, PnP on RGB-D depth** (not monocular) | Depth gives each match a metric 3D point, so there's no scale to estimate or drift; tracking against a keyframe adds one link to the chain per keyframe instead of per frame, so errors accumulate more slowly (drift remains: that's what loop closure is for) | ~15 ms/frame for odometry ([Tracking](results.md#tracking-and-loop-closure)) |
-| **Local BA + pose graph** (not full BA) | Local BA cost stays fixed (10 keyframes); full BA would grow with a map of 200,000+ points. The pose graph corrects the whole trajectory after a loop, cheaply | BA 44–79 ms per keyframe; loop closure 2.9× (fr2) and 3.1× (fr1/room) lower ATE |
+| **Local BA + pose graph** (not full BA) | Local BA cost stays fixed (10 keyframes); full BA would grow with a map of 200,000+ points. The pose graph corrects the whole trajectory after a loop, cheaply | BA 44–79 ms per keyframe (v0.2); loop closure 2.2× (fr2/desk) and 3.1× (fr1/room) lower ATE |
 | **Loop consistency check** against odometry | PnP verification checks that matches agree with each other, not that they're right: repeating texture gives consistently wrong matches with many inliers | Caught a false loop (51 inliers, 2.34 m wrong): structure_far 41.7 → 5.8 cm, no correct loop rejected on 4 sequences ([failure analysis §7](failure-analysis.md#7-false-loops-from-repeating-texture-fixed)) |
 | **Map-point reuse at keyframes only** | A new keyframe re-finds its local map's points (projection + descriptor match), so BA sees each point from more keyframes; tracking itself stays frame-to-keyframe | fr1/room 9.3 → 6.9 cm; refining every frame on the local map and fusing points after loops were measured worse and removed ([map reuse](map-reuse.md), [§12](failure-analysis.md#12-map-reuse-per-frame-refinement-and-fusion-after-loops-didnt-help)) |
 | **One grid update per cell per frame, occupied wins** | In a 2D grid, rays from a camera 1.5 m up pass "through" desks to the wall behind; ~100 free updates beat ~6 hits per frame | Desks reappeared: occupied cells 1,721 → 5,295 ([§10](failure-analysis.md#10-three-things-that-broke-in-the-occupancy-map-fixed)) |
 | **Fit band vs. claim band** (floor, walls) | A thin band (2 cm) fits the plane or line precisely; a wider slab (±5 cm) claims the whole noisy surface, so a cluttered desk is used up in one round and a thick wall isn't found twice | Floor support 4.7% → 10.2% (over the 5% minimum); synthetic floor test 199 of 200 |
 | **Snapshot / solve / apply for async BA** | The back end gets a copy of the window and never sees the map, so the map needs no lock: the only locks are inside the two queues | Worst pose gap 128 → 21 ms; ATE unchanged (6.11 cm), measured with v1.0 ([Real-time](results.md#real-time-performance)) |
-| **Queues of 1; drop-oldest for live input** | Little's law: latency = frames in flight ÷ throughput, so bigger queues only add latency. For a live camera, waiting is worse than losing an old frame | Queue 1 = same throughput as 4 at half the latency; fr3 realtime drops 20% at no observed accuracy loss |
+| **Queues of 1; drop-oldest for live input** | Little's law: latency = frames in flight ÷ throughput, so bigger queues only add latency. For a live camera, waiting is worse than losing an old frame | Queue 1 = same throughput as 4 at half the latency; fr3 realtime drops 21% at no observed accuracy loss |
 
 ## Threading and ownership
 

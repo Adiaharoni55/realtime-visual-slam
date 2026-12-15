@@ -8,9 +8,9 @@ rerun fr2_desk.rrd
 ```
 
 Or open them in the browser with the links at the top of the README; nothing to install.
-The commands that build them: [reproduce.md](reproduce.md#rerun-recordings).
+The commands that build them: [reproduce.md](reproduce.md#rerun-recordings). The SLAM recordings start playing when opened; if one opens at the end, press ⏮ then ▶.
 
-In the two SLAM recordings, keep the timeline (bottom left) on **playback**: on that timeline
+In the three SLAM recordings, keep the timeline (bottom left) on **playback**: on that timeline
 the loop-closure correction is animated.
 
 ## fr2_desk.rrd: tracking and loop closure

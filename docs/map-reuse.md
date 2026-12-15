@@ -6,7 +6,7 @@ in the tag `exp/map-reuse-bc`.
 
 ## Decision rule (written before measuring)
 
-Measured with `python scripts/map_reuse_runs.py <base|A|B|C> --timing`: 5 runs
+Measured with `python scripts/map_reuse_runs.py <base|A|B|C> --timing` (in tag `pre-cleanup`): 5 runs
 (`--start 0..4`) on fr1/xyz, fr1/desk, fr2/desk and fr1/room, with BA and with BA + loops.
 
 Map reuse is kept only if all of these hold:
@@ -69,7 +69,7 @@ Measured before the fr2 depth correction (fr2 then used depth = raw / 5000; see 
 
 (C only differs from B after loop closure, so C with BA alone equals B.)
 
-Real time (`python scripts/bench_realtime.py 5 "pipeline + async BA"`, fr2/desk, pipeline +
+Real time (`python scripts/bench_realtime.py 5 "pipeline + async BA"`, in tag `pre-cleanup`; fr2/desk, pipeline +
 async BA): without reuse 0 of 2965 frames over 33 ms, worst gap 15 ms, ATE 6.12 cm; with stage A
 0 of 2965, worst gap 16 ms, ATE 4.74 ± 0.15 cm, throughput 122 → 119 FPS.
 
