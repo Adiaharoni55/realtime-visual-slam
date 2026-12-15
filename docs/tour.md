@@ -8,7 +8,7 @@ rerun fr2_desk.rrd
 ```
 
 Or open them in the browser with the links at the top of the README; nothing to install.
-The commands that build them are in the README's Reproduce section.
+The commands that build them: [reproduce.md](reproduce.md#rerun-recordings).
 
 In the two SLAM recordings, keep the timeline (bottom left) on **playback**: on that timeline
 the loop-closure correction is animated.

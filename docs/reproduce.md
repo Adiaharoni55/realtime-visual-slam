@@ -1,6 +1,6 @@
 # Reproducing every result
 
-The commands behind each table and image in the [README](../README.md), from the repo root after a Release build (`cmake --preset release && cmake --build --preset release`) and with the TUM sequences in `data/` (see [Quick start](../README.md#quick-start)). For the ATE tables alone, Docker is simpler: see [Quick start](../README.md#quick-start).
+The commands behind each table and image in the [README](../README.md) and [results](results.md), from the repo root after a Release build (`cmake --preset release && cmake --build --preset release`) and with the TUM sequences in `data/` (see [Quick start](../README.md#quick-start)). For the ATE tables alone, Docker is simpler: see [Quick start](../README.md#quick-start).
 
 `rtvm_run_vo` runs local BA and loop closure by default; `--no-ba` and `--no-loops` turn them off for the comparisons. `--start <frame>` skips the first frames (used for the repeated runs).
 
