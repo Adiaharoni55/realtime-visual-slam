@@ -40,7 +40,8 @@ slam = rrb.Blueprint(
         ),
         row_shares=[3, 1],
     ),
-    rrb.TimePanel(timeline="playback"),
+    # Plays on open, looping: the viewer would otherwise open at the end, the map already built.
+    rrb.TimePanel(timeline="playback", play_state="playing", loop_mode="all"),
     collapse_panels=True,
 )
 slam.save("rtvm", os.path.join(out_dir, "slam.rbl"))

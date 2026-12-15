@@ -6,6 +6,7 @@
 #include <iostream>
 #include <utility>
 
+#include <opencv2/imgproc.hpp>
 
 namespace rtvm {
 
@@ -64,8 +65,10 @@ std::array<std::uint8_t, 3> colorAt(const cv::Mat& bgr, const cv::Point2f& pixel
 }  // namespace
 
 LiveView::LiveView(const PinholeCamera& camera, const std::string& rrd_path,
-                   const std::vector<Frame>& frames, const VizSettings& settings)
+                   const std::vector<Frame>& frames, const VizSettings& settings,
+                   const std::string& person_model)
     : settings_(settings), viz_(camera, rrd_path, settings), camera_(camera) {
+    if (!person_model.empty()) segmenter_ = std::make_unique<PersonSegmenter>(person_model);
     Eigen::Matrix3d R;   // columns: where the camera's x, y, z axes point in the world
     R << 1, 0,  0,
          0, 0,  1,
@@ -288,9 +291,17 @@ void LiveView::logDensePatch(int k, const cv::Mat& color, const cv::Mat& depth,
                              const cv::Mat& person_mask) {
     if (depth.empty()) return;
     if (!backproject_) backproject_.emplace(camera_, depth.cols, depth.rows, settings_.dense_step);
+    // People move, so they don't belong in the map: without --mask, segment this keyframe here,
+    // enlarged as in run_vo (the model's edges are imprecise).
+    cv::Mat mask = person_mask;
+    if (mask.empty() && segmenter_) {
+        static const cv::Mat kernel =
+            cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
+        cv::dilate(segmenter_->segment(color), mask, kernel);
+    }
     std::vector<Eigen::Vector3f> points;
     std::vector<std::array<std::uint8_t, 3>> colors;
-    for (const DensePoint& p : (*backproject_)(depth, color, kDenseMaxDepth, person_mask)) {
+    for (const DensePoint& p : (*backproject_)(depth, color, kDenseMaxDepth, mask)) {
         points.push_back(p.position.cast<float>());   // keyframe's camera frame
         colors.push_back({p.bgr[2], p.bgr[1], p.bgr[0]});
     }

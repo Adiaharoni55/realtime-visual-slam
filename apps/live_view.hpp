@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "rtvm/dense.hpp"
 #include "rtvm/pose.hpp"
 #include "rtvm/pose_graph.hpp"
+#include "rtvm/segmentation.hpp"
 #include "rtvm/tum_dataset.hpp"
 #include "rtvm/visual_odometry.hpp"
 #include "visualizer.hpp"
@@ -38,8 +40,11 @@ namespace rtvm {
 class LiveView {
 public:
     // rrd_path empty: open the viewer; otherwise save to that file. settings: how much to log.
+    // person_model: the segmentation model; if given, people are left out of every dense patch
+    // even without --mask (one segmentation per keyframe, not per frame).
     LiveView(const PinholeCamera& camera, const std::string& rrd_path,
-             const std::vector<Frame>& frames, const VizSettings& settings = VizSettings::full());
+             const std::vector<Frame>& frames, const VizSettings& settings = VizSettings::full(),
+             const std::string& person_model = "");
 
     // After vo.track() on a frame. index: frame number shown on the timeline. color: BGR image;
     // depth: the 16-bit depth image. person_mask: the masked pixels (empty without --mask).
@@ -90,6 +95,7 @@ private:
     std::optional<Pose> T_world_gt_;           // ground-truth frame -> world, once placed
     PinholeCamera camera_;
     std::optional<DepthBackprojector> backproject_;   // from the first depth image's size
+    std::unique_ptr<PersonSegmenter> segmenter_;      // people out of the dense map (or none)
     std::vector<Pose> dense_poses_;            // per keyframe with a patch: its last logged pose
     std::size_t tracked_ = 0;                  // frames tracked so far
     std::vector<Eigen::Vector3d> raw_path_;    // uncorrected positions (world), shown frames

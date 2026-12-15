@@ -1,6 +1,6 @@
 # Tour of the Rerun recordings
 
-Three recordings show the system at work. Each opens in its own layout.
+Four recordings show the system at work. Each opens in its own layout.
 
 ```bash
 pip install rerun-sdk==0.44.0          # the viewer; must match the recordings' version
@@ -39,10 +39,20 @@ A handheld camera circles a desk (TUM fr2/desk, 2,965 frames).
 Two people walk in front of a desk (TUM fr3/walking_xyz).
 
 - **Magenta:** people found by the segmentation network; no features and no dense-map
-  points are taken there, so the people leave no trails in the 3D scene.
+  points are taken there, so the people leave no trails in the 3D scene (the dense map leaves
+  people out in every recording when the model is there, also without `--mask`).
 - **Look at frames 150–400.** When people fill most of the view, too few static features
   remain: inliers drop, frames fail (see the events log), and the error jumps. A documented
   limit; see the [failure analysis](failure-analysis.md).
+
+## fr1_room.rrd: a whole room
+
+The handheld camera goes once around TUM fr1/room, an office, and back to where it started.
+
+- **The dense map** grows keyframe by keyframe; at each accepted loop (47) the drifted part
+  snaps back onto the rest of the room.
+- **Compare with the gray path** (motion capture): this run's error is 6.9 cm (ATE).
+- The poses of this run are the ones `fr1_room_map.rrd` is built from.
 
 ## fr1_room_map.rrd: the room map
 

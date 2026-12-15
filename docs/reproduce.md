@@ -72,6 +72,8 @@ cmake --preset release -DRTVM_WITH_RERUN=ON && cmake --build --preset release
 ./build/release/rtvm_run_vo data/rgbd_dataset_freiburg2_desk configs/tum_fr2.yaml --rrd output/fr2_desk.rrd
 ./build/release/rtvm_run_vo data/rgbd_dataset_freiburg3_walking_xyz configs/tum_fr3.yaml --no-ba --mask \
     --rrd output/fr3_walking.rrd
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml --rrd output/fr1_room.rrd \
+    --out output/fr1_room_slam
 # The room map (same command as the map image, plus --rrd)
 ./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
     --poses output/trajectory_fr1_room.txt --robot-radius 0.14 --path 2.6 0.1 -0.2 2.6 \
@@ -80,7 +82,7 @@ cmake --preset release -DRTVM_WITH_RERUN=ON && cmake --build --preset release
 # Layouts merged into the files, then compacted
 python scripts/make_blueprint.py           # writes output/blueprints/{slam,map}.rbl
 mkdir -p output/publish
-for pair in fr2_desk:slam fr3_walking:slam fr1_room_map:map; do
+for pair in fr2_desk:slam fr3_walking:slam fr1_room:slam fr1_room_map:map; do
     rec=${pair%%:*}; bp=${pair##*:}
     rerun rrd merge output/$rec.rrd output/blueprints/$bp.rbl > output/publish/$rec.merged.rrd
     rerun rrd optimize output/publish/$rec.merged.rrd > output/publish/$rec.rrd

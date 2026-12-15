@@ -16,6 +16,7 @@ https://github.com/user-attachments/assets/58341253-a5f9-4778-b37c-4a737bf82112
 
 - [fr2/desk: tracking and the loop-closure snap](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr2_desk.rrd) (26 MB)
 - [fr3/walking_xyz: people masked out, and where tracking fails](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr3_walking.rrd) (14 MB)
+- [fr1/room: SLAM around a whole room, the dense map pulled together by 47 loop closures](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr1_room.rrd) (19 MB)
 - [fr1/room: the occupancy map with labels, walls, heights and an A\* path](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr1_room_map.rrd) (9 MB)
 
 What to look at in each: [tour of the recordings](docs/tour.md).
@@ -96,12 +97,12 @@ Both programs take a sequence folder and its camera file (`configs/tum_fr1.yaml`
 
 ### Tracking: `rtvm_run_vo <TUM folder> <camera yaml> [options]`
 
-By default: tracking, local bundle adjustment, and loop closure (when `models/orb_vocab.bin` exists).
+By default: tracking, local bundle adjustment, and loop closure (when `models/orb_vocab.bin` exists). With the segmentation model, people are always left out of the viewer's dense map (one segmentation per keyframe), with or without `--mask`.
 
 | Option | What it does | When to use it |
 | --- | --- | --- |
 | `--realtime` | Frames arrive at their recorded times, like a 30 FPS camera (the oldest is dropped when behind); stages run on their own threads, BA in the background | To see live behavior: no frame waits for BA. A little less accurate on fast motion (fr1) |
-| `--mask` | Ignores keypoints on people (needs the segmentation model) | Scenes with people walking; ~40 ms per frame |
+| `--mask` | Tracking ignores keypoints on people (needs the segmentation model) | Scenes with people walking; ~40 ms per frame |
 | `--no-ba`, `--no-loops` | Turn off bundle adjustment or loop closure | Only to compare |
 | `--viz`, `--rrd <file>` | Show the run live in Rerun, or save a recording (Rerun build) | To watch the map and the loop-closure snap |
 | `--start <n>` | Skip the first n frames | Repeated runs (n = 0..4) |
@@ -111,7 +112,7 @@ Output: `trajectory.txt` (final, TUM format), `trajectory_vo.txt` (before loop c
 
 ### Room map: `rtvm_export_cloud <TUM folder> <camera yaml> [options]`
 
-By default: SLAM's poses from `output/trajectory.txt` (run `rtvm_run_vo` first), the floor found with gravity when the sequence has accelerometer data and the camera file is calibrated for it (fr1), otherwise with the cameras' orientation; furniture labels when the segmentation model exists; the map turned so the walls run along x and y; a path from the first camera position to the farthest free cell.
+By default: SLAM's poses from `output/trajectory.txt` (run `rtvm_run_vo` first), the floor found with gravity when the sequence has accelerometer data and the camera file is calibrated for it (fr1), otherwise with the cameras' orientation; furniture labels, and people left out of the map and the cloud, when the segmentation model exists; the map turned so the walls run along x and y; a path from the first camera position to the farthest free cell.
 
 | Option | What it does | When to use it |
 | --- | --- | --- |
@@ -136,7 +137,7 @@ Output: `map.png` (free white, occupied black, unknown gray), `map_height.png`, 
 - **Local bundle adjustment:** the newest 10 keyframes and their map points (Ceres, Huber loss), optionally on a background thread.
 - **Map-point reuse:** each new keyframe re-finds the points of its local map, so a point is observed by more keyframes instead of being created again.
 - **Loop closure:** an ORB vocabulary (DBoW2) for place recognition, PnP verification, a consistency check against odometry, and an SE(3) pose graph.
-- **Person masking and labels:** DeepLabV3-MobileNetV3 exported to ONNX and run from C++; no keypoints on people, and the same model labels the furniture in the map.
+- **People and labels:** DeepLabV3-MobileNetV3 exported to ONNX and run from C++; people are left out of the maps (and, with `--mask`, out of tracking), and the same model labels the furniture.
 - **Room map:** the floor plane by RANSAC (with gravity when available), a log-odds occupancy grid with ray casting, heights, furniture labels, walls snapped to the room's right angles, and A\* paths for a round robot.
 - **Real time:** loading, segmentation and tracking as a pipeline over bounded queues, bundle adjustment on a copy of its window in the background.
 - **Visualization:** live or recorded in [Rerun](https://rerun.io), from SLAM's own output ([tour of the recordings](docs/tour.md)).

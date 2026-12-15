@@ -97,15 +97,16 @@ The cell errors are mostly shifts of 1–2 cells. The walls are the least stable
 
 ## Visualization
 
-With the Rerun build, any run can be watched live or saved as a recording. The three recordings at the top of this page open in the browser, each in its own layout: the 3D scene, the camera image with keypoints and the person mask, the trajectory against ground truth, an event log and plots for SLAM; the map in 3D and 2D for the room.
+With the Rerun build, any run can be watched live or saved as a recording. The four recordings at the top of the README open in the browser, each in its own layout: the 3D scene, the camera image with keypoints and the person mask, the trajectory against ground truth, an event log and plots for SLAM; the map in 3D and 2D for the room.
 
 | Recording | Frames | What it shows |
 | --- | --- | --- |
 | [fr2/desk](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr2_desk.rrd) | 2,965 | tracking, the dense map growing keyframe by keyframe, and the loop-closure snap |
 | [fr3/walking_xyz](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr3_walking.rrd) | 827 | people masked out; tracking fails in frames 150–400 while the camera faces the ceiling |
+| [fr1/room](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr1_room.rrd) | 1,362 | tracking around a whole room: the dense map and 47 loop closures |
 | [fr1/room (map)](https://app.rerun.io/version/0.44.0/?url=https://adiaharoni55.github.io/realtime-visual-slam-demo/fr1_room_map.rrd) | 137 used | labels, heights, walls, an A\* path and the narrowest point |
 
-The dense map grows live: each keyframe adds a patch of its depth image (every 16th pixel, people masked out), placed by its SLAM pose, and the patch moves whenever BA or a loop closure moves the keyframe. At each loop closure, a copy of the pose graph is optimized and the correction is animated; tracking itself is unchanged (identical trajectories with and without the viewer). Logging takes under 1 ms per frame: the live viewer runs at 82 FPS on fr2/desk with every thread on. Published recordings are compacted from 288 to 26 MB (fr2/desk), mainly by logging images every 4th frame at half size. What to look for in each: [tour of the recordings](tour.md).
+The dense map grows live: each keyframe adds a patch of its depth image (every 16th pixel, people masked out), placed by its SLAM pose, and the patch moves whenever BA or a loop closure moves the keyframe. At each loop closure, a copy of the pose graph is optimized and the correction is animated; tracking itself is unchanged (identical trajectories with and without the viewer). Logging takes under 1 ms per frame, plus one person segmentation per keyframe when the model is there, so people never enter the dense map (5.4 ms per frame on average on fr2/desk). Without the segmentation, the live viewer ran at 82 FPS on fr2/desk with every thread on. Published recordings are compacted from 288 to 26 MB (fr2/desk), mainly by logging images every 4th frame at half size. What to look for in each: [tour of the recordings](tour.md).
 
 ## Real-time performance
 

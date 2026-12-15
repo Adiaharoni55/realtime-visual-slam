@@ -856,13 +856,15 @@ int main(int argc, char** argv) {
         std::cerr << "Could not open " << out_path.string() << '\n';
         return 1;
     }
+    // People move, so they're left out of the saved cloud, as out of the grid.
     out << "ply\nformat ascii 1.0\n"
-        << "element vertex " << points.size() << '\n'
+        << "element vertex " << points.size() - person_points << '\n'
         << "property float x\nproperty float y\nproperty float z\n"
         << "property uchar red\nproperty uchar green\nproperty uchar blue\n"
         << "end_header\n";
     out << std::fixed << std::setprecision(4);
     for (const ColoredPoint& p : points) {
+        if (p.voc_class == rtvm::voc::kPerson) continue;
         // int(...): a uchar would print as a character, not a number. OpenCV stores BGR.
         out << p.position.x() << ' ' << p.position.y() << ' ' << p.position.z() << ' '
             << int(p.bgr[2]) << ' ' << int(p.bgr[1]) << ' ' << int(p.bgr[0]) << '\n';
@@ -873,7 +875,7 @@ int main(int argc, char** argv) {
     if (segmenter) {
         std::cout << std::fixed << std::setprecision(1) << "Segmentation: "
                   << 1000.0 * segment_seconds / used_frames << " ms per frame, "
-                  << person_points << " points on or near people (left out of the grid)\n";
+                  << person_points << " points on or near people (left out of the grid and the cloud)\n";
     }
 
     std::vector<Eigen::Vector3d> positions;
@@ -936,6 +938,7 @@ int main(int argc, char** argv) {
         floor_points.reserve(points.size());
         rgb.reserve(points.size());
         for (const ColoredPoint& p : points) {
+            if (p.voc_class == rtvm::voc::kPerson) continue;   // people: not part of the map
             floor_points.push_back(world_to_floor * p.position);
             rgb.push_back({p.bgr[2], p.bgr[1], p.bgr[0]});
         }

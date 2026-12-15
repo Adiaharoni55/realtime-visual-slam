@@ -182,10 +182,14 @@ int main(int argc, char** argv) {
         if (!rrd_path.empty()) {
             std::cout << "Saving Rerun recording to " << rrd_path << '\n';
         }
+        // People are left out of the dense map whenever the model is there.
+        const bool have_model = std::filesystem::exists(mask_path);
+        std::cout << "Dense map: people " << (have_model ? "left out" : "kept (no model)") << '\n';
         live_view = std::make_unique<rtvm::LiveView>(
             camera, rrd_path, frames,
             // A recording logs less (smaller images, fewer map updates), to be shared.
-            rrd_path.empty() ? rtvm::VizSettings::full() : rtvm::VizSettings::light());
+            rrd_path.empty() ? rtvm::VizSettings::full() : rtvm::VizSettings::light(),
+            have_model ? mask_path.string() : std::string());
     }
 #endif
 
