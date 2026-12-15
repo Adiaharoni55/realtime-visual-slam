@@ -30,9 +30,9 @@ namespace {
 void printUsage(const char* program) {
     std::cerr << "Usage: " << program << " <TUM folder> <camera yaml> [options]\n"
               << "By default: local bundle adjustment, and loop closure if <models>/orb_vocab.bin\n"
-              << "exists. Options:\n"
+              << "exists. Loading, masking and tracking always run on their own threads. Options:\n"
               << "  --realtime        a simulated 30 FPS camera: frames at their timestamps, the\n"
-              << "                    oldest dropped when behind; threaded, BA in the background\n"
+              << "                    oldest dropped when behind; BA in the background\n"
               << "  --mask            ignore keypoints on people (<models>/deeplabv3_mobilenet.onnx)\n"
               << "  --no-ba           no local bundle adjustment\n"
               << "  --no-loops        no loop closure\n"
@@ -43,8 +43,8 @@ void printUsage(const char* program) {
               << "  --models <dir>    vocabulary and segmentation model (default: models)\n";
 }
 
-// One frame on its way through the stages: load -> segment -> track. In --pipeline mode the
-// stages run on different threads, and the packet is moved from one to the next, never shared.
+// One frame on its way through the stages: load -> segment -> track. The stages run on
+// different threads, and the packet is moved from one to the next, never shared.
 struct FramePacket {
     std::size_t index = 0;   // into the frame list
     cv::Mat gray;            // for tracking
@@ -124,14 +124,12 @@ int main(int argc, char** argv) {
     params.ceres_threads = 4;   // BA p95 111 -> 63 ms; the results don't depend on it
     // Real time: BA on a background thread, so tracking never waits for it.
     params.async_ba = realtime;
-    // Real time: the loader, the segmenter and tracking on their own threads.
-    const bool pipeline = realtime;
     // Queue capacity 1: the same throughput as 4 on fr2 and fr3, half the latency.
     constexpr std::size_t kQueueSize = 1;
 
     std::cout << "Mode: "
-              << (realtime ? "real time (simulated 30 FPS camera, pipeline, async BA)"
-                           : "sequential")
+              << (realtime ? "real time (simulated 30 FPS camera, async BA)"
+                           : "as fast as possible (every frame, BA waited for)")
               << "\nLocal BA: " << (local_ba ? "on" : "off")
               << "\nLoop closure: "
               << (loops ? "on (" + vocab_path.string() + ")"
@@ -197,12 +195,10 @@ int main(int argc, char** argv) {
     csv << "timestamp,matches,inliers,success,new_keyframe,loop_candidate,loop_score,loop_inliers,loop_accepted,rejected,masked,loop_inconsistent"
         // Where the frame's time went (ms). ms_track holds ms_orb ... ms_ba.
         // ms_total: the frame's latency, from the start of its loading to the end of its
-        // tracking and logging. Sequential: the sum of the stages (plus anything untimed).
-        // Pipeline: also the time it waited in the queues.
+        // tracking and logging: the stages plus the time it waited in the queues.
         // ms_done: when the frame was finished, since the first frame started loading
         // (throughput = frames / last ms_done; the gaps between frames are the stalls).
-        // q1, q2: how many frames waited in each queue when this one reached tracking
-        // (pipeline only, 0 otherwise).
+        // q1, q2: how many frames waited in each queue when this one reached tracking.
         << ",ms_load,ms_segment,ms_track,ms_orb,ms_match,ms_pnp,ms_keyframe,ms_loop_detect"
            ",ms_loop_verify,ms_ba,ms_viz,ms_total,ms_done,q1,q2"
         // Async BA: ba_delay = a result was applied this frame, made this many frames ago
@@ -216,7 +212,7 @@ int main(int argc, char** argv) {
     need_color = need_color || live_view;
 #endif
 
-    // The three stages. In --pipeline mode each runs on its own thread, so each may use only
+    // The three stages. Each runs on its own thread, so each may use only
     // its own objects (plus read-only ones):
     //   load:    the image files                      (loader thread)
     //   segment: segmenter (the ONNX session), kernel (segmenter thread)
@@ -309,34 +305,27 @@ int main(int argc, char** argv) {
     };
 
     auto start = run_start;
-    if (pipeline) {
-        // Queue capacity: every frame waits behind the frames in the queues, so latency ~
-        // (frames in flight) / throughput: small queues give lower latency at the same
-        // throughput, as long as no stage varies much in speed.
-        std::size_t next = 0;
-        rtvm::runPipeline<FramePacket>(
-            kQueueSize,
-            [&]() -> std::optional<FramePacket> {   // loader thread
-                if (next == frames.size()) return std::nullopt;
-                if (realtime) {
-                    // The simulated camera: frame i is ready at run_start + (its timestamp - the
-                    // first one's), not as soon as the previous one is pushed.
-                    const auto due = run_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                        std::chrono::duration<double>(frames[next].timestamp - frames[0].timestamp));
-                    std::this_thread::sleep_until(due);
-                }
-                return load(next++);   // load() starts the frame's latency clock: from capture
-            },
-            segment,                                 // segmenter thread
-            track,                                   // this thread
-            /*drop_oldest=*/realtime);
-    } else {
-        for (std::size_t i = 0; i < frames.size(); ++i) {
-            FramePacket p = load(i);
-            segment(p);
-            track(std::move(p), rtvm::PipelineFill{});
-        }
-    }
+    // Queue capacity: every frame waits behind the frames in the queues, so latency ~
+    // (frames in flight) / throughput: small queues give lower latency at the same
+    // throughput, as long as no stage varies much in speed. The stages keep the frames in
+    // order, so without --realtime the result is the same as running them one after another.
+    std::size_t next = 0;
+    rtvm::runPipeline<FramePacket>(
+        kQueueSize,
+        [&]() -> std::optional<FramePacket> {   // loader thread
+            if (next == frames.size()) return std::nullopt;
+            if (realtime) {
+                // The simulated camera: frame i is ready at run_start + (its timestamp - the
+                // first one's), not as soon as the previous one is pushed.
+                const auto due = run_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::duration<double>(frames[next].timestamp - frames[0].timestamp));
+                std::this_thread::sleep_until(due);
+            }
+            return load(next++);   // load() starts the frame's latency clock: from capture
+        },
+        segment,                                 // segmenter thread
+        track,                                   // this thread
+        /*drop_oldest=*/realtime);
     // Async BA: wait for the last job and apply it (no-op in sync mode).
     vo.finish();
     auto end = std::chrono::steady_clock::now();

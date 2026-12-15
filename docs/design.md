@@ -24,7 +24,7 @@ flowchart LR
 
 With the viewer on, a copy of the pose graph is also optimized at each loop, for display only; tracking doesn't use it. The viewer also segments each keyframe (when the model is there), so people never enter its dense map.
 
-Without `--realtime`, the same stages run one after another on the main thread. The pipeline alone gives byte-identical results; async BA doesn't, because each result lands a few frames late ([Real-time](results.md#real-time-performance)).
+The three threads always run. Without `--realtime`, no frame is dropped and tracking waits for each BA, so the result is byte-identical to running the stages one after another. `--realtime` adds the simulated camera, drop-oldest and async BA; async BA isn't byte-identical, because each result lands a few frames late ([Real-time](results.md#real-time-performance)).
 
 ## Modules
 

@@ -97,11 +97,11 @@ Both programs take a sequence folder and its camera file (`configs/tum_fr1.yaml`
 
 ### Tracking: `rtvm_run_vo <TUM folder> <camera yaml> [options]`
 
-By default: tracking, local bundle adjustment, and loop closure (when `models/orb_vocab.bin` exists). With the segmentation model, people are always left out of the viewer's dense map (one segmentation per keyframe), with or without `--mask`.
+By default: tracking, local bundle adjustment, and loop closure (when `models/orb_vocab.bin` exists). Loading, segmentation and tracking run on their own threads; every frame is used and waits for BA, so the result is the same as one thread. With the segmentation model, people are always left out of the viewer's dense map (one segmentation per keyframe), with or without `--mask`.
 
 | Option | What it does | When to use it |
 | --- | --- | --- |
-| `--realtime` | Frames arrive at their recorded times, like a 30 FPS camera (the oldest is dropped when behind); stages run on their own threads, BA in the background | To see live behavior: no frame waits for BA. A little less accurate on fast motion (fr1) |
+| `--realtime` | Frames arrive at their recorded times, like a 30 FPS camera (the oldest is dropped when behind); BA in the background | To see live behavior: no frame waits for BA. A little less accurate on fast motion (fr1) |
 | `--mask` | Tracking ignores keypoints on people (needs the segmentation model) | Scenes with people walking; ~40 ms per frame |
 | `--no-ba`, `--no-loops` | Turn off bundle adjustment or loop closure | Only to compare |
 | `--viz`, `--rrd <file>` | Show the run live in Rerun, or save a recording (Rerun build) | To watch the map and the loop-closure snap |

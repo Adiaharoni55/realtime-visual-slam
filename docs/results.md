@@ -110,7 +110,7 @@ The dense map grows live: each keyframe adds a patch of its depth image (every 1
 
 ## Real-time performance
 
-Median of 5 runs on AC power (ATE: mean ± std). fr2/desk with BA and loop closure; fr3/walking_xyz with loop closure and masking. "Pose gap" is the time between two consecutive poses: the pause a robot would see. Measured with v1.3, where the pipeline and async BA were separate options; `--realtime` now turns both on together, with the simulated 30 FPS camera.
+Median of 5 runs on AC power (ATE: mean ± std). fr2/desk with BA and loop closure; fr3/walking_xyz with loop closure and masking. "Pose gap" is the time between two consecutive poses: the pause a robot would see. Measured with v1.3, where the pipeline and async BA were separate options; now the pipeline is always on, and `--realtime` adds async BA and the simulated 30 FPS camera.
 
 | Config | Throughput | Latency mean / p95 | Pose gap p95 / worst | Frames > 33 ms | Frames dropped | ATE | Peak memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
