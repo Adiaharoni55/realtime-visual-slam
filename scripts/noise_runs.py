@@ -15,27 +15,30 @@ import sys
 import numpy as np
 
 STARTS = [0, 1, 2, 3, 4]
-VOCAB = ["--vocab", "models/orb_vocab.bin"]
-MASK = ["--mask", "models/deeplabv3_mobilenet.onnx"]
+# rtvm_run_vo runs BA and loop closure by default; each configuration turns off what it doesn't use.
+ODOMETRY = ["--no-ba", "--no-loops"]
+LOOPS = ["--no-ba"]
+BA = ["--no-loops"]
+MASK = ["--mask"]
 WALKING = ("data/rgbd_dataset_freiburg3_walking_xyz", "configs/tum_fr3.yaml")
 SITTING = ("data/rgbd_dataset_freiburg3_sitting_xyz", "configs/tum_fr3.yaml")
 STRUCTURE = ("data/rgbd_dataset_freiburg3_structure_texture_far", "configs/tum_fr3.yaml")
 
 # (name, (sequence, camera), extra arguments)
 CONFIGS = [
-    ("walking odometry", WALKING, []),
-    ("walking odometry + mask", WALKING, MASK),
-    ("walking loops", WALKING, VOCAB),
-    ("walking loops + mask", WALKING, VOCAB + MASK),
-    ("sitting odometry", SITTING, []),
-    ("sitting odometry + mask", SITTING, MASK),
-    ("sitting loops", SITTING, VOCAB),
-    ("sitting loops + mask", SITTING, VOCAB + MASK),
-    ("structure odometry", STRUCTURE, []),
-    ("structure odometry + mask", STRUCTURE, MASK),
-    ("structure BA", STRUCTURE, ["--ba"]),
-    ("structure loops", STRUCTURE, VOCAB),
-    ("structure BA + loops", STRUCTURE, ["--ba"] + VOCAB),
+    ("walking odometry", WALKING, ODOMETRY),
+    ("walking odometry + mask", WALKING, ODOMETRY + MASK),
+    ("walking loops", WALKING, LOOPS),
+    ("walking loops + mask", WALKING, LOOPS + MASK),
+    ("sitting odometry", SITTING, ODOMETRY),
+    ("sitting odometry + mask", SITTING, ODOMETRY + MASK),
+    ("sitting loops", SITTING, LOOPS),
+    ("sitting loops + mask", SITTING, LOOPS + MASK),
+    ("structure odometry", STRUCTURE, ODOMETRY),
+    ("structure odometry + mask", STRUCTURE, ODOMETRY + MASK),
+    ("structure BA", STRUCTURE, BA),
+    ("structure loops", STRUCTURE, LOOPS),
+    ("structure BA + loops", STRUCTURE, []),
 ]
 
 
@@ -67,7 +70,7 @@ for name, (seq, camera), extra in CONFIGS:
         ate = rmse(run(["evo_ape", "tum", gt, "output/trajectory.txt", "--align"]))
         rpe = rmse(run(["evo_rpe", "tum", gt, "output/trajectory.txt", "--align",
                         "--delta", "30", "--delta_unit", "f", "--all_pairs"]))
-        loops, wrong = loop_check(seq) if "--vocab" in extra else (0, 0)
+        loops, wrong = loop_check(seq) if "--no-loops" not in extra else (0, 0)
         results.append((name, start, ate, rpe, loops, wrong, failed))
         print(f"{name:<26} start {start}: ATE {100 * ate:6.2f} cm  RPE {100 * rpe:5.2f} cm  "
               f"loops {loops:3d} ({wrong} wrong)  failed {failed}", flush=True)

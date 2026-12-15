@@ -1,15 +1,11 @@
 # Test program: all test files go in this list
 add_executable(rtvm_tests
-    test_version.cpp
     test_camera.cpp
     test_pose.cpp
     test_tum_dataset.cpp
-    test_depth_source.cpp
     test_features.cpp
     test_motion.cpp
-    test_ceres.cpp
     test_pose_graph.cpp
-    test_dbow2.cpp
     test_loop_detector.cpp
     test_vocabulary.cpp
     test_bundle_adjustment.cpp
@@ -18,6 +14,7 @@ add_executable(rtvm_tests
     test_local_map.cpp
     test_dense.cpp
     test_mapping.cpp
+    test_gravity.cpp
     test_occupancy_grid.cpp
     test_walls.cpp
     test_planning.cpp

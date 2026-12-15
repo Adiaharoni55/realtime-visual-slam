@@ -84,11 +84,11 @@ The last argument can be `fr1_xyz`, `fr1_desk`, `fr2_desk`, `fr1_room`, `fr3_wal
 cmake --preset release && cmake --build --preset release
 ctest --test-dir build/release --output-on-failure
 ./build/release/rtvm_train_vocab models/orb_vocab.bin data/rgbd_dataset_freiburg1_xyz
-./build/release/rtvm_run_vo data/rgbd_dataset_freiburg1_xyz configs/tum_fr1.yaml --ba --vocab models/orb_vocab.bin
+./build/release/rtvm_run_vo data/rgbd_dataset_freiburg1_xyz configs/tum_fr1.yaml
 evo_ape tum data/rgbd_dataset_freiburg1_xyz/groundtruth.txt output/trajectory.txt --align
 ```
 
-**Optional: the segmentation model** (for `--mask` and the map's furniture labels): `pip install torch torchvision onnx onnxruntime pillow`, then `python scripts/export_segmentation.py` writes `models/deeplabv3_mobilenet.onnx` (44 MB) and checks it against PyTorch.
+**Optional: the segmentation model** (for `--mask` and the map's furniture labels, which turn on by themselves once it's there): `pip install torch torchvision onnx onnxruntime pillow`, then `python scripts/export_segmentation.py` writes `models/deeplabv3_mobilenet.onnx` (44 MB) and checks it against PyTorch.
 
 ## Usage
 
@@ -98,35 +98,40 @@ evo_ape tum data/rgbd_dataset_freiburg1_xyz/groundtruth.txt output/trajectory.tx
 ./build/release/rtvm_run_vo <TUM folder> <camera yaml> [options]
 ```
 
-The camera file matches the sequence: `configs/tum_fr1.yaml`, `tum_fr2.yaml` or `tum_fr3.yaml`. Without options, it runs visual odometry only.
+The camera file matches the sequence: `configs/tum_fr1.yaml`, `tum_fr2.yaml` or `tum_fr3.yaml`. By default it runs the full system, for the best accuracy: tracking, local bundle adjustment, and loop closure with `models/orb_vocab.bin` (off, with a message, if the file isn't there).
 
-| Option | What it does |
-| --- | --- |
-| `--ba` | Local bundle adjustment over the newest 10 keyframes |
-| `--vocab <file>` | Loop closure with this ORB vocabulary (and the pose graph at the end) |
-| `--mask <model.onnx>` | Ignore keypoints on people (segmentation model) |
-| `--pipeline` | Loading, segmentation and tracking on their own threads |
-| `--backend async` | Bundle adjustment on a background thread (with `--ba`) |
-| `--no-map-reuse` | Don't re-find local-map points at new keyframes (the v1.0 behavior) |
-| `--realtime` | Feed frames at their recorded timestamps, like a 30 FPS camera; drop the oldest when behind |
-| `--viz`, `--rrd <file>` | Show live in Rerun, or save a recording (build with `-DRTVM_WITH_RERUN=ON`; viewer: `pip install rerun-sdk==0.44.0`) |
-| `--start <n>`, `--max-frames <n>` | Skip the first frames; stop after n frames |
-
-The fastest configuration: `--ba --vocab models/orb_vocab.bin --pipeline --backend async`. All options: run it without arguments.
+| Option | What it does | When to use it |
+| --- | --- | --- |
+| `--realtime` | Frames arrive at their recorded times, like a 30 FPS camera, and the oldest is dropped when behind; loading, masking and tracking run on their own threads, BA in the background | To see how the system behaves live: no frame waits for BA (0 frames over 33 ms on fr2/desk). On fast motion (fr1) it's a little less accurate |
+| `--mask` | Ignores keypoints on people (needs `models/deeplabv3_mobilenet.onnx`) | Scenes with people walking (fr3/walking); it costs ~40 ms per frame |
+| `--no-ba`, `--no-loops` | Turn off bundle adjustment or loop closure | Only to compare (the tracking table) |
+| `--viz`, `--rrd <file>` | Show the run live in Rerun, or save a recording to share (build with `-DRTVM_WITH_RERUN=ON`; viewer: `pip install rerun-sdk==0.44.0`) | To watch the map and the loop-closure snap |
+| `--start <n>` | Skip the first n frames | Repeated runs (n = 0..4): almost the same data, different keyframes |
+| `--out <dir>`, `--models <dir>` | Where results go (default `output`) and where the vocabulary and model are (default `models`) | Several runs at once; Docker |
 
 **Output** (in `output/`): `trajectory.txt` (after loop closure) and `trajectory_vo.txt` (before), both in TUM format for evo; `stats.csv` (per frame: matches, inliers, keyframes, loops, the time of each stage); `loops.csv` (accepted loops). `python scripts/profile_table.py` turns `stats.csv` into a timing table, `python scripts/plot_stats.py` into a plot.
 
 ### Room map: `rtvm_export_cloud`
 
-Builds the top-down occupancy map from the depth images and the camera poses (by default the sequence's motion-capture poses; `--compare-poses` also builds the map from SLAM's trajectory and compares the two, see [docs/reproduce.md](docs/reproduce.md#occupancy-map)). The example needs the fr1/room sequence; `--segment` (furniture labels) is optional:
+Builds the top-down occupancy map of a room from the depth images and the camera poses. The example needs the fr1/room sequence:
 
 ```bash
 ./build/release/rtvm_export_cloud data/rgbd_dataset_freiburg1_room configs/tum_fr1.yaml \
-    --segment models/deeplabv3_mobilenet.onnx --grid output/map.png \
-    --robot-radius 0.14 --path -1.05 0.63 1.4 -0.7 --grid-scale 5 --out output/room_cloud.ply
+    --robot-radius 0.14 --path -1.05 0.63 1.4 -0.7
 ```
 
-This writes the map images (`output/map*.png`: grid, labels, walls, an A\* path between two floor points given in meters) and a colored point cloud; with the Rerun build, `--rrd <file>` also records the map in 3D. The commands behind every table and image are in [docs/reproduce.md](docs/reproduce.md).
+By default it uses the sequence's motion-capture poses, finds the floor with gravity from the accelerometer (when the camera file has `R_cam_acc` and the sequence has `accelerometer.txt`: fr1), labels the furniture (when `models/deeplabv3_mobilenet.onnx` is there), turns the map so the walls run along the image axes, and plans a path from the first camera position to the farthest free cell. It writes `output/map/`: the map images (`map*.png`: grid, heights, labels, walls, path) and the colored point cloud (`cloud.ply`).
+
+| Option | What it does | When to use it |
+| --- | --- | --- |
+| `--poses <file>` | Builds the map from these poses (e.g. SLAM's `output/trajectory.txt`) instead | The map a robot would actually build |
+| `--compare-poses <file>` | Also builds the map from these poses, on the same grid and floor, and compares the two (IoU, heights, walls) | To measure what SLAM's pose errors do to the map ([docs/reproduce.md](docs/reproduce.md#occupancy-map)) |
+| `--path x0 y0 x1 y1`, `--robot-radius <m>` | The path's start and goal on the floor (meters), and the robot's radius (default 0.2) | Planning a specific route |
+| `--rrd <file>` | Also saves the map in 3D as a Rerun recording | To look around the room |
+| `--no-gravity` | Takes "up" from the cameras' orientation instead of the accelerometer | Only to compare with the old behavior |
+| `--out <dir>`, `--models <dir>` | Output folder (default `output/map`) and model folder (default `models`) | |
+
+The commands behind every table and image are in [docs/reproduce.md](docs/reproduce.md).
 
 ## Results
 
@@ -207,7 +212,9 @@ TUM fr1/room, every 10th frame, 5 cm cells, built from SLAM's own poses (BA + lo
 
 *Free floor white, obstacles black, unknown gray; chairs red, monitors amber, the plant green; light orange: free floor too close to an obstacle for the robot. Teal: walls; green: an A\* path for a 0.14 m robot; magenta ring: the narrowest point.*
 
-The floor is found by sequential RANSAC (the lowest large horizontal plane, so a desk with more points doesn't win). Every depth point updates a log-odds grid: free along its ray, occupied where it hits something 0.10–1.80 m above the floor. Walls are lines fitted to the faces of tall cells and snapped to the room's right angles; A\* plans with obstacles inflated by the robot's radius. Each occupied cell gets one furniture vote per frame from the segmentation model.
+The floor is found by sequential RANSAC (the lowest large horizontal plane, so a desk with more points doesn't win), within 5° of gravity from the Kinect's accelerometer. Every depth point updates a log-odds grid: free along its ray, occupied where it hits something 0.10–1.80 m above the floor. Walls are lines fitted to the faces of tall cells and snapped to the room's right angles; A\* plans with obstacles inflated by the robot's radius. Each occupied cell gets one furniture vote per frame from the segmentation model.
+
+**Gravity finds the floor where the camera's orientation can't.** Without an accelerometer, "up" comes from the cameras' average orientation, but a handheld camera looks down at the desk: that hint is 27–44° from vertical on fr1/xyz, fr1/desk and fr1/desk2, outside the 20° the fit allows, and no floor was found on any of them. With gravity, all three have a floor, with the desks 0.70–0.75 m above it, checked visually in the point clouds. On fr1/room, the floor and the map are unchanged. The original accuracy rule (a better SLAM map on fr1/room) didn't pass; this robustness result was measured afterwards ([failure analysis, section 15](docs/failure-analysis.md#15-gravity-from-the-accelerometer-a-sure-floor-but-no-better-room-map)). fr2 and fr3 have no usable accelerometer calibration, so they still use the cameras' orientation.
 
 **SLAM map vs. reference map** (the same code run on the motion-capture poses, so this measures what SLAM's pose errors do to the map; for this comparison only, the SLAM poses are first aligned to the ground truth with evo):
 
@@ -235,7 +242,7 @@ The dense map grows live: each keyframe adds a patch of its depth image (every 1
 
 ### Real-time performance
 
-Median of 5 runs on AC power (ATE: mean ± std). fr2/desk with BA and loop closure; fr3/walking_xyz with loop closure and masking. "Pose gap" is the time between two consecutive poses: the pause a robot would see.
+Median of 5 runs on AC power (ATE: mean ± std). fr2/desk with BA and loop closure; fr3/walking_xyz with loop closure and masking. "Pose gap" is the time between two consecutive poses: the pause a robot would see. Measured with v1.3, where the pipeline and async BA were separate options; `--realtime` now turns both on together, with the simulated 30 FPS camera.
 
 | Config | Throughput | Latency mean / p95 | Pose gap p95 / worst | Frames > 33 ms | Frames dropped | ATE | Peak memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -276,10 +283,10 @@ More, with measurements: [failure analysis](docs/failure-analysis.md).
 realtime-visual-slam/
 ├── include/rtvm/   # Public headers
 ├── src/            # Library implementation
-├── apps/           # Programs: rtvm_run_vo, rtvm_export_cloud (maps), rtvm_train_vocab, rtvm_convert_vocab, rtvm_segment_demo
+├── apps/           # Programs: rtvm_run_vo (SLAM), rtvm_export_cloud (room map), rtvm_train_vocab
 ├── tests/          # Unit tests and small test fixtures
 ├── configs/        # Camera parameters (YAML)
-├── scripts/        # Evaluation (reproduce.sh, benchmarks), model export, plotting
+├── scripts/        # Evaluation (reproduce.sh, repeated runs), model export, calibration, plotting
 ├── docs/           # Design, failure analysis, reproduction commands, tour of the recordings, images
 ├── CMakeLists.txt
 ├── CMakePresets.json

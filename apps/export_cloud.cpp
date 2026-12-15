@@ -1,27 +1,6 @@
-// Exports a TUM sequence as a colored 3D point cloud (PLY), to look at the room before mapping it.
-// Usage: rtvm_export_cloud <TUM folder> <camera yaml>
-//            [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]
-//            [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]
-//            [--segment <model.onnx>] [--label-examples <folder>] [--compare-poses <file>]
-//            [--path x0 y0 x1 y1] [--robot-radius r] [--grid-scale N]
-// --floor: also fit the floor plane and print a histogram of point heights above it.
-// --grid:  also fit the floor and save a top-down occupancy grid (5 cm cells) as an image.
-// --segment: run the segmentation model on every used frame. With --grid, people are left out
-//          of the map and furniture labels are drawn into <grid>_labels.png.
-// --label-examples: with --grid and --segment, save for each label the camera frames that voted
-//          for it most, next to the label map, to check the labels by eye.
-// --compare-poses: with --grid, also build the map from these poses (e.g. SLAM) on the same
-//          grid and floor as the reference map (--poses, or ground truth), and compare them:
-//          <grid>_compare*.png, <grid>_diff.png and IoU numbers.
-// --path:  with --grid, plan a path (A*) from (x0, y0) to (x1, y1), floor coordinates in
-//          meters, for a round robot of --robot-radius meters (default 0.2); without --path,
-//          from the first camera position to the free cell farthest from it. <grid>_path.png
-//          shows the labels, walls and path.
-// --straighten: with --grid, turn the map about the floor normal so the room's walls run along
-//          x and y (found on a first pass over the map itself; no ground truth needed).
-// --grid-scale: pixels per cell in the walls / path images (default 4).
-// --rrd:   with --grid, also save the map as a Rerun recording (needs RTVM_WITH_RERUN): the
-//          cloud, the label map on the floor, heights, walls, the path, and the 2D map.
+// The room map from an RGB-D sequence: a colored point cloud, the floor, a top-down occupancy
+// grid (5 cm cells) with furniture labels, walls and an A* path for a round robot.
+// Usage: see printUsage. Writes <out>/cloud.ply and <out>/map*.png.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -44,6 +23,7 @@
 
 #include "rtvm/camera.hpp"
 #include "rtvm/dense.hpp"
+#include "rtvm/gravity.hpp"
 #include "rtvm/mapping.hpp"
 #include "rtvm/motion.hpp"
 #include "rtvm/planning.hpp"
@@ -59,18 +39,20 @@
 
 namespace {
 
+// The floor normal may differ from gravity by at most this (20 with the cameras' average up,
+// which is 15-44 degrees from vertical on the fr1 sequences).
+constexpr double kGravityFloorAngleDeg = 5.0;
+// Every 10th frame, every 8th pixel in both directions, depth up to 4 m (Kinect depth gets
+// noisy beyond it).
+constexpr std::size_t kEvery = 10;
+constexpr int kStep = 8;
+constexpr double kMaxDepth = 4.0;
+
 struct ColoredPoint {
     Eigen::Vector3d position;   // world coordinates
     cv::Vec3b bgr;              // OpenCV's channel order
     std::uint8_t voc_class;     // Pascal VOC class from the segmenter (person also near people)
     std::uint16_t u, v;         // the pixel it came from
-};
-
-// What --label-examples needs of each used frame.
-struct FrameInfo {
-    std::string rgb_path;
-    double timestamp;
-    cv::Mat classes;            // the segmenter's class map, before the person mask is dilated
 };
 
 // The pose closest in time to t, or nothing if none is within max_diff seconds.
@@ -92,19 +74,30 @@ std::optional<rtvm::Pose> closestPose(const std::vector<rtvm::TimedPose>& poses,
 }
 
 void printUsage(const char* program) {
-    std::cerr << "Usage: " << program << " <TUM folder> <camera yaml>"
-              << " [--poses <trajectory file>] [--depth-dir <folder>] [--out <file.ply>]"
-              << " [--every N] [--step N] [--max-depth M] [--floor] [--grid <file.png>]"
-              << " [--segment <model.onnx>] [--label-examples <folder>]"
-              << " [--compare-poses <file>] [--path x0 y0 x1 y1] [--robot-radius r]"
-              << " [--straighten] [--grid-scale N] [--rrd <file.rrd>]\n";
+    std::cerr << "Usage: " << program << " <TUM folder> <camera yaml> [options]\n"
+              << "By default: ground-truth poses; up from gravity when the camera yaml has\n"
+              << "R_cam_acc and the sequence has accelerometer.txt; furniture labels when\n"
+              << "<models>/deeplabv3_mobilenet.onnx exists; the map turned so the walls run along\n"
+              << "x and y; a path from the first camera to the farthest free cell. Options:\n"
+              << "  --poses <file>          build the map from these poses (e.g. SLAM's)\n"
+              << "  --compare-poses <file>  also build it from these poses, compare the two\n"
+              << "  --path x0 y0 x1 y1      plan the path between these floor points (meters)\n"
+              << "  --robot-radius <m>      the robot's radius (default 0.2)\n"
+              << "  --rrd <file>            also save the map as a Rerun recording\n"
+              << "  --no-gravity            up from the cameras' orientation, as before gravity\n"
+              << "  --out <dir>             output folder (default: output/map)\n"
+              << "  --models <dir>          the segmentation model's folder (default: models)\n";
 }
 
 // Fits the floor to the points and prints the plane, or nothing if no floor is found.
-// up_hint: the average of the cameras' "up" directions in the world.
+// up_hint: gravity, or the average of the cameras' "up" directions in the world,
+// with the floor normal allowed max_angle_deg from it.
 std::optional<rtvm::Plane> fitAndPrintFloor(const std::vector<Eigen::Vector3d>& points,
-                                            const Eigen::Vector3d& up_hint) {
-    const std::optional<rtvm::FloorFit> fit = rtvm::fitFloorPlane(points, up_hint);
+                                            const Eigen::Vector3d& up_hint,
+                                            double max_angle_deg) {
+    rtvm::FloorParams params;
+    params.max_angle_deg = max_angle_deg;
+    const std::optional<rtvm::FloorFit> fit = rtvm::fitFloorPlane(points, up_hint, params);
     if (!fit) {
         std::cout << "\nFloor: not found\n";
         return std::nullopt;
@@ -125,33 +118,6 @@ std::optional<rtvm::Plane> fitAndPrintFloor(const std::vector<Eigen::Vector3d>& 
 }
 
 // Prints a histogram of the points' heights above the plane.
-void printHeightHistogram(const std::vector<Eigen::Vector3d>& points, const rtvm::Plane& plane) {
-    // Heights in 5 cm bins from -0.5 to 2.5 m; points outside that range are counted separately.
-    constexpr double kMin = -0.5, kMax = 2.5, kBin = 0.05;
-    constexpr int kBins = 60;   // (kMax - kMin) / kBin
-    constexpr int kBarWidth = 60;
-    std::vector<int> counts(kBins, 0);
-    int below = 0, above = 0;
-    for (const Eigen::Vector3d& p : points) {
-        const double h = plane.height(p);
-        if (h < kMin) ++below;
-        else if (h >= kMax) ++above;
-        else counts[std::min(kBins - 1, static_cast<int>((h - kMin) / kBin))]++;
-    }
-    const int largest = *std::max_element(counts.begin(), counts.end());
-
-    std::cout << std::fixed << "\nHeight above floor (m)   points\n"
-              << "  below " << std::setprecision(2) << std::setw(5) << kMin << "      "
-              << std::setw(7) << below << '\n';
-    for (int b = 0; b < kBins; ++b) {
-        const double lo = kMin + b * kBin;
-        const int bar = largest > 0 ? (counts[b] * kBarWidth + largest - 1) / largest : 0;
-        std::cout << "  [" << std::setw(5) << lo << ", " << std::setw(5) << lo + kBin << ")  "
-                  << std::setw(7) << counts[b] << ' ' << std::string(bar, '#') << '\n';
-    }
-    std::cout << "  above " << std::setw(5) << kMax << "      " << std::setw(7) << above << '\n';
-}
-
 std::vector<Eigen::Vector3d> transformAll(const std::vector<Eigen::Vector3d>& points,
                                           const Eigen::Isometry3d& transform) {
     std::vector<Eigen::Vector3d> out;
@@ -194,7 +160,7 @@ rtvm::OccupancyGrid buildOccupancyGrid(const std::vector<Eigen::Vector3d>& point
     return grid;
 }
 
-// --straighten: turns the floor frame about its z axis by the smallest angle that puts the
+// Turns the floor frame about its z axis by the smallest angle that puts the
 // room's walls along x and y. The walls come from a map built in the current frame; walls
 // refitted on the turned grid can come out a few degrees off, so this repeats (at most 3
 // passes) until they're within 1 degree.
@@ -235,6 +201,13 @@ std::optional<rtvm::OccupancyGrid> compareMaps(
     const std::vector<Eigen::Vector3d>& cameras, const std::vector<Eigen::Vector3d>& other_cameras,
     const Eigen::Isometry3d& world_to_floor, const std::filesystem::path& grid_path, bool labels);
 
+// map.png -> map<suffix>.png
+std::filesystem::path withSuffix(const std::filesystem::path& path, const std::string& suffix) {
+    std::filesystem::path p = path;
+    p.replace_filename(path.stem().string() + suffix + path.extension().string());
+    return p;
+}
+
 // Saves the grid as an image; with labels, also the furniture label image
 // (<path stem>_labels.png) and a legend.
 bool saveOccupancyGrid(const rtvm::OccupancyGrid& grid, const std::filesystem::path& path,
@@ -255,13 +228,8 @@ bool saveOccupancyGrid(const rtvm::OccupancyGrid& grid, const std::filesystem::p
         return false;
     }
     // The height layer: a colored image to look at and the raw millimeters (16-bit PNG).
-    auto withSuffix = [&](const std::string& suffix) {
-        std::filesystem::path p = path;
-        p.replace_filename(path.stem().string() + suffix + path.extension().string());
-        return p;
-    };
-    const std::filesystem::path height_path = withSuffix("_height");
-    const std::filesystem::path height_mm_path = withSuffix("_height_mm");
+    const std::filesystem::path height_path = withSuffix(path, "_height");
+    const std::filesystem::path height_mm_path = withSuffix(path, "_height_mm");
     if (!cv::imwrite(height_path.string(), grid.toHeightImage()) ||
         !cv::imwrite(height_mm_path.string(), grid.toHeightMillimeters())) {
         std::cerr << "Could not write " << height_path.string() << '\n';
@@ -300,8 +268,7 @@ bool saveOccupancyGrid(const rtvm::OccupancyGrid& grid, const std::filesystem::p
               << "Saved " << height_mm_path.string() << " (16-bit, millimeters, 0 = none)\n";
 
     if (labels) {
-        std::filesystem::path label_path = path;
-        label_path.replace_filename(path.stem().string() + "_labels" + path.extension().string());
+        const std::filesystem::path label_path = withSuffix(path, "_labels");
         if (!cv::imwrite(label_path.string(), grid.toLabelImage())) {
             std::cerr << "Could not write " << label_path.string() << '\n';
             return false;
@@ -326,16 +293,10 @@ bool saveOccupancyGrid(const rtvm::OccupancyGrid& grid, const std::filesystem::p
     return true;
 }
 
-std::filesystem::path withSuffix(const std::filesystem::path& path, const std::string& suffix) {
-    std::filesystem::path p = path;
-    p.replace_filename(path.stem().string() + suffix + path.extension().string());
-    return p;
-}
+// Pixels per cell in the overlay images (walls, path, wall comparison).
+constexpr int kGridScale = 5;
 
-// Pixels per cell in the overlay images (walls, path, wall comparison): --grid-scale.
-int g_grid_scale = 4;
-
-// The map as a BGR image, g_grid_scale pixels per cell, for drawing walls on.
+// The map as a BGR image, kGridScale pixels per cell, for drawing walls on.
 cv::Mat wallCanvas(const rtvm::OccupancyGrid& grid, bool labels) {
     cv::Mat base;
     if (labels) {
@@ -344,14 +305,14 @@ cv::Mat wallCanvas(const rtvm::OccupancyGrid& grid, bool labels) {
         cv::cvtColor(grid.toImage(), base, cv::COLOR_GRAY2BGR);
     }
     cv::Mat big;
-    cv::resize(base, big, cv::Size(), g_grid_scale, g_grid_scale, cv::INTER_NEAREST);
+    cv::resize(base, big, cv::Size(), kGridScale, kGridScale, cv::INTER_NEAREST);
     return big;
 }
 
 cv::Point wallPixel(const rtvm::OccupancyGrid& grid, const Eigen::Vector2d& p) {
     const Eigen::Vector2d c = (p - grid.origin()) / grid.resolution();   // in cells
-    return {static_cast<int>(std::lround(c.x() * g_grid_scale)),
-            static_cast<int>(std::lround((grid.height() - c.y()) * g_grid_scale))};
+    return {static_cast<int>(std::lround(c.x() * kGridScale)),
+            static_cast<int>(std::lround((grid.height() - c.y()) * kGridScale))};
 }
 
 void drawWalls(cv::Mat& image, const rtvm::OccupancyGrid& grid,
@@ -558,7 +519,7 @@ PathResult savePath(const rtvm::OccupancyGrid& grid, const std::filesystem::path
         const cv::Point np = wallPixel(grid, center(neck->where));
         const cv::Point bp = wallPixel(grid, center(blocker));
         const cv::Scalar magenta(200, 0, 200);
-        const int ring = static_cast<int>(std::lround(neck->clearance * g_grid_scale));
+        const int ring = static_cast<int>(std::lround(neck->clearance * kGridScale));
         cv::circle(image, np, ring, magenta, 2, cv::LINE_AA);
         cv::line(image, np, bp, magenta, 2, cv::LINE_AA);
         std::ostringstream text;
@@ -653,11 +614,8 @@ std::optional<rtvm::OccupancyGrid> compareMaps(
 
     std::cout << "\n==== Reference map ====";
     if (!saveOccupancyGrid(reference, grid_path, labels)) return std::nullopt;
-    std::filesystem::path other_path = grid_path, diff_path = grid_path;
-    other_path.replace_filename(grid_path.stem().string() + "_compare" +
-                                grid_path.extension().string());
-    diff_path.replace_filename(grid_path.stem().string() + "_diff" +
-                               grid_path.extension().string());
+    const std::filesystem::path other_path = withSuffix(grid_path, "_compare");
+    const std::filesystem::path diff_path = withSuffix(grid_path, "_diff");
     std::cout << "\n==== Compared map (same grid, same floor) ====";
     if (!saveOccupancyGrid(other, other_path, labels)) return std::nullopt;
     if (!cv::imwrite(diff_path.string(), rtvm::comparisonImage(reference, other))) {
@@ -702,167 +660,23 @@ std::optional<rtvm::OccupancyGrid> compareMaps(
     return reference;
 }
 
-// For each label (and for people, who are left out of the map): the frames whose points voted
-// most for cells that ended up with that label. Each image: the camera frame with the class's
-// pixels tinted and the voting points dotted | the label map with those cells and the camera.
-void saveLabelExamples(const rtvm::OccupancyGrid& grid, const Eigen::Isometry3d& world_to_floor,
-                       const std::vector<ColoredPoint>& points,
-                       const std::vector<std::size_t>& frame_starts,
-                       const std::vector<Eigen::Vector3d>& cameras,
-                       const std::vector<FrameInfo>& frames, const std::filesystem::path& dir,
-                       int per_label = 3) {
-    struct Kind {
-        std::uint8_t voc_class;
-        std::string name;
-        std::optional<rtvm::CellLabel> label;   // nothing: people (not in the map)
-    };
-    const std::vector<Kind> kinds{
-        {rtvm::voc::kChair, "chair", rtvm::CellLabel::kChair},
-        {rtvm::voc::kDiningTable, "table", rtvm::CellLabel::kTable},
-        {rtvm::voc::kPottedPlant, "plant", rtvm::CellLabel::kPlant},
-        {rtvm::voc::kSofa, "sofa", rtvm::CellLabel::kSofa},
-        {rtvm::voc::kTvMonitor, "monitor", rtvm::CellLabel::kMonitor},
-        {rtvm::voc::kPerson, "person", std::nullopt},
-    };
-    constexpr int kMinPoints = 5;    // fewer voting points: not worth showing
-    constexpr int kMinGap = 10;      // chosen frames at least this many used frames apart
-
-    std::filesystem::create_directories(dir);
-    const cv::Mat label_map = grid.toLabelImage();
-    const int panel_h = 480;
-    const double scale = static_cast<double>(panel_h) / grid.height();
-    auto mapPixel = [&](rtvm::Cell c) {
-        return cv::Point(static_cast<int>((c.x + 0.5) * scale),
-                         static_cast<int>((grid.height() - 1 - c.y + 0.5) * scale));
-    };
-
-    std::cout << "\nLabel examples in " << dir.string() << ":\n";
-    for (const Kind& kind : kinds) {
-        const cv::Vec3b color = kind.label ? rtvm::labelColor(*kind.label) : cv::Vec3b(255, 0, 255);
-
-        // Per frame: the points of this class that landed in a cell with this label.
-        std::vector<std::vector<std::size_t>> voting(frames.size());
-        for (std::size_t f = 0; f < frames.size(); ++f) {
-            for (std::size_t i = frame_starts[f]; i < frame_starts[f + 1]; ++i) {
-                const ColoredPoint& p = points[i];
-                if (frames[f].classes.at<std::uint8_t>(p.v, p.u) != kind.voc_class) continue;
-                if (kind.label) {
-                    const Eigen::Vector3d q = world_to_floor * p.position;
-                    const auto cell = grid.worldToCell(q.x(), q.y());
-                    if (!cell || grid.label(*cell) != kind.label) continue;
-                }
-                voting[f].push_back(i);
-            }
-        }
-
-        std::vector<std::size_t> order(frames.size());
-        std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            return voting[a].size() > voting[b].size();
-        });
-        std::vector<std::size_t> chosen;
-        for (std::size_t f : order) {
-            if (static_cast<int>(chosen.size()) == per_label) break;
-            if (static_cast<int>(voting[f].size()) < kMinPoints) break;
-            const bool far_enough = std::all_of(chosen.begin(), chosen.end(), [&](std::size_t c) {
-                return std::abs(static_cast<long>(c) - static_cast<long>(f)) >= kMinGap;
-            });
-            if (far_enough) chosen.push_back(f);
-        }
-
-        for (std::size_t n = 0; n < chosen.size(); ++n) {
-            const std::size_t f = chosen[n];
-            cv::Mat rgb = cv::imread(frames[f].rgb_path, cv::IMREAD_COLOR);
-            if (rgb.empty()) continue;
-
-            // Left: outline the class's pixels and mark the voting points with small dots, leaving
-            // the object itself visible so the label can be judged.
-            const cv::Mat mask = frames[f].classes == kind.voc_class;
-            std::vector<std::vector<cv::Point>> contours;
-            cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-            cv::drawContours(rgb, contours, -1, cv::Scalar(0, 0, 0), 4);   // dark halo
-            cv::drawContours(rgb, contours, -1, cv::Scalar(color[0], color[1], color[2]), 2);
-            for (std::size_t i : voting[f]) {
-                cv::circle(rgb, cv::Point(points[i].u, points[i].v), 1,
-                           cv::Scalar(color[0], color[1], color[2]), cv::FILLED);
-            }
-            if (rgb.rows != panel_h) {
-                cv::resize(rgb, rgb, cv::Size(rgb.cols * panel_h / rgb.rows, panel_h));
-            }
-
-            // Right: the label map, the cells these points voted for, and the camera with a line
-            // to them.
-            cv::Mat map;
-            cv::resize(label_map, map, cv::Size(static_cast<int>(grid.width() * scale), panel_h), 0,
-                       0, cv::INTER_NEAREST);
-            Eigen::Vector2d centroid = Eigen::Vector2d::Zero();
-            int in_grid = 0;
-            for (std::size_t i : voting[f]) {
-                const Eigen::Vector3d q = world_to_floor * points[i].position;
-                const auto cell = grid.worldToCell(q.x(), q.y());
-                if (!cell) continue;
-                cv::circle(map, mapPixel(*cell), 4, cv::Scalar(255, 0, 255), 1);   // magenta ring
-                centroid += Eigen::Vector2d(cell->x, cell->y);
-                ++in_grid;
-            }
-            const Eigen::Vector3d cam = world_to_floor * cameras[f];
-            if (const auto cam_cell = grid.worldToCell(cam.x(), cam.y())) {
-                const cv::Point cam_px = mapPixel(*cam_cell);
-                if (in_grid > 0) {
-                    centroid /= in_grid;
-                    const rtvm::Cell target{static_cast<int>(centroid.x()),
-                                            static_cast<int>(centroid.y())};
-                    cv::line(map, cam_px, mapPixel(target), cv::Scalar(255, 0, 255), 1);
-                }
-                cv::circle(map, cam_px, 6, cv::Scalar(255, 0, 255), cv::FILLED);
-            }
-
-            cv::Mat canvas;
-            cv::hconcat(rgb, map, canvas);
-            cv::Mat caption(32, canvas.cols, CV_8UC3, cv::Scalar(30, 30, 30));
-            std::ostringstream text;
-            text << kind.name << "  |  frame " << std::fixed << std::setprecision(2)
-                 << frames[f].timestamp << "  |  " << voting[f].size()
-                 << (kind.label ? " points in " + kind.name + " cells" : " points on people");
-            cv::putText(caption, text.str(), cv::Point(10, 22), cv::FONT_HERSHEY_SIMPLEX, 0.6,
-                        cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
-            cv::vconcat(caption, canvas, canvas);
-
-            const std::filesystem::path out =
-                dir / (kind.name + "_" + std::to_string(n + 1) + ".png");
-            cv::imwrite(out.string(), canvas);
-            std::cout << "  " << out.filename().string() << ": " << text.str() << '\n';
-        }
-        if (chosen.empty()) std::cout << "  " << kind.name << ": no frame with enough points\n";
-    }
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::vector<std::string> positional;
-    std::string poses_path;    // empty = ground truth
-    std::string depth_dir;     // empty = the sequence's own (Kinect) depth images
-    std::filesystem::path out_path = "output/room_cloud.ply";
-    int every = 10;            // use every N-th frame
-    int step = 8;              // use every N-th pixel in both directions
-    double max_depth = 4.0;    // meters; Kinect depth gets noisy beyond this
-    bool floor = false;        // also fit the floor and print a height histogram
-    bool straighten = false;   // turn the map so the walls run along x and y
-    std::filesystem::path grid_path;   // empty = no occupancy grid
-    std::string model_path;            // empty = no segmentation
-    std::filesystem::path examples_dir;   // empty = no label examples
-    std::string compare_path;             // empty = no second map
-    std::optional<Eigen::Vector4d> path_ends;   // x0 y0 x1 y1 from --path
-    double robot_radius = 0.2;            // meters (a robot vacuum)
-    std::string rrd_path;                 // empty = no Rerun recording
+    std::vector<std::string> positional;   // <TUM folder> <camera yaml>
+    std::string poses_path;                // --poses: empty = ground truth
+    std::string compare_path;              // --compare-poses: empty = no second map
+    std::optional<Eigen::Vector4d> path_ends;   // --path x0 y0 x1 y1
+    double robot_radius = 0.2;             // --robot-radius: meters (a robot vacuum)
+    std::string rrd_path;                  // --rrd: empty = no Rerun recording
+    bool use_gravity = true;               // --no-gravity: up from the cameras instead
+    std::filesystem::path out_dir = "output/map";
+    std::filesystem::path models_dir = "models";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        const bool takes_value =
-            arg == "--poses" || arg == "--depth-dir" || arg == "--out" || arg == "--every" ||
-            arg == "--step" || arg == "--max-depth" || arg == "--grid" || arg == "--segment" ||
-            arg == "--label-examples" || arg == "--compare-poses" ||
-            arg == "--robot-radius" || arg == "--grid-scale" || arg == "--rrd";
+        const bool takes_value = arg == "--poses" || arg == "--compare-poses" ||
+                                 arg == "--robot-radius" || arg == "--rrd" || arg == "--out" ||
+                                 arg == "--models";
         if (arg == "--path") {   // four values
             if (i + 4 >= argc) {
                 printUsage(argv[0]);
@@ -878,27 +692,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (arg == "--poses") poses_path = argv[++i];
-        else if (arg == "--depth-dir") depth_dir = argv[++i];
-        else if (arg == "--out") out_path = argv[++i];
-        else if (arg == "--every") every = std::stoi(argv[++i]);
-        else if (arg == "--step") step = std::stoi(argv[++i]);
-        else if (arg == "--max-depth") max_depth = std::stod(argv[++i]);
-        else if (arg == "--floor") floor = true;
-        else if (arg == "--straighten") straighten = true;
-        else if (arg == "--grid") grid_path = argv[++i];
-        else if (arg == "--segment") model_path = argv[++i];
-        else if (arg == "--label-examples") examples_dir = argv[++i];
         else if (arg == "--compare-poses") compare_path = argv[++i];
         else if (arg == "--robot-radius") robot_radius = std::stod(argv[++i]);
-        else if (arg == "--grid-scale") g_grid_scale = std::stoi(argv[++i]);
         else if (arg == "--rrd") rrd_path = argv[++i];
-        else positional.push_back(arg);
+        else if (arg == "--no-gravity") use_gravity = false;
+        else if (arg == "--out") out_dir = argv[++i];
+        else if (arg == "--models") models_dir = argv[++i];
+        else if (arg.rfind("--", 0) == 0) {
+            std::cerr << "Unknown option " << arg << '\n';
+            printUsage(argv[0]);
+            return 1;
+        } else positional.push_back(arg);
     }
-    if (positional.size() != 2 || every < 1 || step < 1 || max_depth <= 0.0 ||
-        (!examples_dir.empty() && (grid_path.empty() || model_path.empty())) ||
-        (!compare_path.empty() && grid_path.empty()) || (!rrd_path.empty() && grid_path.empty()) ||
-        robot_radius < 0.0 ||
-        g_grid_scale < 1 || g_grid_scale > 20) {
+    if (positional.size() != 2 || robot_radius < 0.0) {
         printUsage(argv[0]);
         return 1;
     }
@@ -909,13 +715,26 @@ int main(int argc, char** argv) {
         return 1;
     }
 #endif
-    if (!depth_dir.empty() && !std::filesystem::is_directory(depth_dir)) {
-        std::cerr << "Depth folder " << depth_dir << " does not exist\n";
-        return 1;
-    }
+    const std::filesystem::path out_path = out_dir / "cloud.ply";
+    const std::filesystem::path grid_path = out_dir / "map.png";
+    // Furniture labels (and people left out of the map) when the segmentation model is there.
+    const std::filesystem::path model_path = models_dir / "deeplabv3_mobilenet.onnx";
+    const bool labels = std::filesystem::exists(model_path);
 
     const std::string dir = positional[0];
     const rtvm::PinholeCamera camera = rtvm::loadCameraFromYaml(positional[1]);
+    // "Up" for the floor: gravity from the accelerometer when the camera config has R_cam_acc
+    // and the sequence has accelerometer data (fr1); otherwise the cameras' average orientation.
+    std::unique_ptr<rtvm::GravitySource> gravity;
+    const std::string accel_path = dir + "/accelerometer.txt";
+    if (use_gravity && std::filesystem::exists(accel_path)) {
+        if (const std::optional<Eigen::Matrix3d> R_cam_acc =
+                rtvm::loadAccelerometerRotation(positional[1])) {
+            auto accel = std::make_unique<rtvm::AccelerometerGravity>(
+                rtvm::readTumAccelerometer(accel_path), *R_cam_acc);
+            if (accel->keptSamples() > 0) gravity = std::move(accel);
+        }
+    }
     // With --poses, groundtruth.txt is not read at all: the cloud comes from the RGB-D images
     // and the given poses only (e.g. SLAM's trajectory.txt, in SLAM's own frame).
     const auto frames = rtvm::associateTum(
@@ -932,25 +751,24 @@ int main(int argc, char** argv) {
         std::cout << "Compared poses: " << compare_path << '\n';
     }
     std::cout << "Poses: " << (poses_path.empty() ? "ground truth" : poses_path) << '\n'
-              << "Depth: " << (depth_dir.empty() ? "sequence (Kinect)" : depth_dir) << '\n'
-              << "Every " << every << " frames, every " << step << " pixels, depth up to "
-              << max_depth << " m\n";
+              << "Up from: " << (gravity ? "gravity (accelerometer)" : "camera hint") << '\n'
+              << "Labels: "
+              << (labels ? "on (" + model_path.string() + ")"
+                         : "off (" + model_path.string() + " not found)")
+              << '\n';
 
-    // The segmenter (optional), and the kernel that enlarges person masks as in run_vo: the
-    // model's edges are imprecise, and depth at a person's border is often the person.
+    // The segmenter (with the model), and the kernel that enlarges person masks as in run_vo:
+    // the model's edges are imprecise, and depth at a person's border is often the person.
     std::unique_ptr<rtvm::PersonSegmenter> segmenter;
-    if (!model_path.empty()) {
-        std::cout << "Segmenting with " << model_path << '\n';
-        segmenter = std::make_unique<rtvm::PersonSegmenter>(model_path);
-    }
+    if (labels) segmenter = std::make_unique<rtvm::PersonSegmenter>(model_path.string());
     const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
     double segment_seconds = 0.0;
     long person_points = 0;
 
-    std::vector<FrameInfo> frame_infos;   // only filled for --label-examples
     std::optional<rtvm::DepthBackprojector> backproject;   // from the first image's size
     std::vector<ColoredPoint> points;
     Eigen::Vector3d up_sum = Eigen::Vector3d::Zero();   // sum of the cameras' up in the world
+    std::vector<Eigen::Vector3d> gravity_ups;           // --gravity: each frame's up in the world
     std::vector<Eigen::Vector3d> cameras;       // each used frame's camera position (world)
     std::vector<std::size_t> frame_starts{0};   // frame f's points: [frame_starts[f], [f + 1])
     std::vector<Eigen::Vector3d> compare_positions;   // the same points with the compared poses
@@ -958,7 +776,7 @@ int main(int argc, char** argv) {
     int no_compare_pose = 0;   // frames skipped because the compared poses have none
     int used_frames = 0;
     int missing_depth = 0;   // frames with a pose but no readable 16-bit depth image
-    for (std::size_t i = 0; i < frames.size(); i += static_cast<std::size_t>(every)) {
+    for (std::size_t i = 0; i < frames.size(); i += kEvery) {
         const rtvm::Frame& frame = frames[i];
 
         const std::optional<rtvm::Pose> pose =
@@ -974,12 +792,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Predicted depth (--depth-dir) is named like the RGB image, since it was computed from it.
-        const std::string depth_path =
-            depth_dir.empty()
-                ? dir + "/" + frame.depth_path
-                : (std::filesystem::path(depth_dir) /
-                   std::filesystem::path(frame.rgb_path).filename()).string();
+        const std::string depth_path = dir + "/" + frame.depth_path;
         // exists() first: imread prints an OpenCV warning for every missing file.
         const cv::Mat depth = std::filesystem::exists(depth_path)
                                   ? cv::imread(depth_path, cv::IMREAD_UNCHANGED)
@@ -990,7 +803,7 @@ int main(int argc, char** argv) {
             ++missing_depth;
             continue;
         }
-        if (!backproject) backproject.emplace(camera, depth.cols, depth.rows, step);
+        if (!backproject) backproject.emplace(camera, depth.cols, depth.rows, kStep);
 
         // Class map: every pixel's VOC class, with person spread over the dilated person mask.
         // TUM depth is registered to RGB, so the depth pixel (u, v) has the class at (u, v).
@@ -1000,22 +813,23 @@ int main(int argc, char** argv) {
             classes = segmenter->classify(color);
             segment_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (!examples_dir.empty()) {
-                frame_infos.push_back(
-                    {dir + "/" + frame.rgb_path, frame.timestamp, classes.clone()});
-            }
             cv::Mat person = classes == rtvm::voc::kPerson;
             cv::dilate(person, person, kernel);
             classes.setTo(rtvm::voc::kPerson, person);
         }
 
-        for (const rtvm::DensePoint& p : (*backproject)(depth, color, max_depth)) {
+        for (const rtvm::DensePoint& p : (*backproject)(depth, color, kMaxDepth)) {
             const std::uint8_t voc_class = classes.at<std::uint8_t>(p.v, p.u);
             if (voc_class == rtvm::voc::kPerson) ++person_points;
             points.push_back({*pose * p.position, p.bgr, voc_class, p.u, p.v});
             if (compare_pose) compare_positions.push_back(*compare_pose * p.position);
         }
         up_sum += pose->rotation() * Eigen::Vector3d(0.0, -1.0, 0.0);   // camera y points down
+        if (gravity) {
+            if (const auto up = gravity->upInCamera(frame.timestamp)) {
+                gravity_ups.push_back(pose->rotation() * *up);
+            }
+        }
         cameras.push_back(pose->translation());
         if (compare_pose) compare_cameras.push_back(compare_pose->translation());
         frame_starts.push_back(points.size());
@@ -1037,7 +851,7 @@ int main(int argc, char** argv) {
     }
 
     // PLY needs the number of points in its header, so write only now.
-    if (out_path.has_parent_path()) std::filesystem::create_directories(out_path.parent_path());
+    std::filesystem::create_directories(out_dir);
     std::ofstream out(out_path);
     if (!out) {
         std::cerr << "Could not open " << out_path.string() << '\n';
@@ -1063,77 +877,82 @@ int main(int argc, char** argv) {
                   << person_points << " points on or near people (left out of the grid)\n";
     }
 
-    if (floor || !grid_path.empty()) {
-        std::vector<Eigen::Vector3d> positions;
-        positions.reserve(points.size());
-        std::vector<std::uint8_t> classes;
-        classes.reserve(points.size());
-        for (const ColoredPoint& p : points) {
-            positions.push_back(p.position);
-            classes.push_back(p.voc_class);
-        }
-
-        const std::optional<rtvm::Plane> plane = fitAndPrintFloor(positions, up_sum / used_frames);
-        if (!plane) return 1;
-        if (floor) printHeightHistogram(positions, *plane);
-        if (!grid_path.empty()) {
-            Eigen::Isometry3d world_to_floor = rtvm::floorFrame(*plane);
-            if (straighten) {
-                world_to_floor = straightenFloorFrame(positions, classes, frame_starts, cameras,
-                                                      world_to_floor);
-            }
-            std::optional<rtvm::OccupancyGrid> built;
-            if (compare_path.empty()) {
-                built = buildOccupancyGrid(positions, classes, frame_starts, cameras,
-                                           world_to_floor);
-                if (!saveOccupancyGrid(*built, grid_path, segmenter != nullptr)) return 1;
-                saveWalls(*built, grid_path, segmenter != nullptr);
-            } else {
-                built = compareMaps(positions, compare_positions, classes, frame_starts, cameras,
-                                    compare_cameras, world_to_floor, grid_path,
-                                    segmenter != nullptr);
-                if (!built) return 1;
-            }
-            const rtvm::OccupancyGrid& grid = *built;
-            const Eigen::Vector3d first_camera = world_to_floor * cameras.front();
-            const Eigen::Vector2d start =
-                path_ends ? Eigen::Vector2d(path_ends->x(), path_ends->y())
-                          : Eigen::Vector2d(first_camera.x(), first_camera.y());
-            std::optional<Eigen::Vector2d> goal;
-            if (path_ends) goal = Eigen::Vector2d(path_ends->z(), path_ends->w());
-            const PathResult planned =
-                savePath(grid, grid_path, segmenter != nullptr, robot_radius, start, goal);
-#ifdef RTVM_WITH_RERUN
-            if (!rrd_path.empty()) {
-                // Everything in the floor frame: the map lies on z = 0.
-                rtvm::MapRecorder recorder(rrd_path);
-                std::vector<Eigen::Vector3d> floor_points;
-                std::vector<std::array<std::uint8_t, 3>> rgb;
-                floor_points.reserve(points.size());
-                rgb.reserve(points.size());
-                for (const ColoredPoint& p : points) {
-                    floor_points.push_back(world_to_floor * p.position);
-                    rgb.push_back({p.bgr[2], p.bgr[1], p.bgr[0]});
-                }
-                recorder.logCloud(floor_points, rgb);
-                recorder.logCameraPath(transformAll(cameras, world_to_floor));
-                recorder.logGrid(grid, {}, planned.zone);
-                recorder.logWalls(planned.walls);
-                if (!planned.route.empty()) recorder.logPath(planned.route);
-                if (planned.neck) {
-                    recorder.logBottleneck(*planned.neck, planned.neck_radius, planned.neck_label);
-                }
-                recorder.logMapImage(planned.image);
-                std::cout << "Saved " << rrd_path << " (Rerun recording of the map)\n";
-            }
-#else
-            static_cast<void>(planned);
-#endif
-            if (!examples_dir.empty()) {
-                saveLabelExamples(grid, world_to_floor, points, frame_starts, cameras,
-                                  frame_infos, examples_dir);
-            }
-        }
+    std::vector<Eigen::Vector3d> positions;
+    positions.reserve(points.size());
+    std::vector<std::uint8_t> classes;
+    classes.reserve(points.size());
+    for (const ColoredPoint& p : points) {
+        positions.push_back(p.position);
+        classes.push_back(p.voc_class);
     }
+
+    // The floor, within 5 degrees of gravity, or within 20 of the cameras' average up.
+    Eigen::Vector3d up_hint = up_sum / used_frames;
+    double max_angle_deg = rtvm::FloorParams{}.max_angle_deg;
+    if (const std::optional<rtvm::WorldUp> up = rtvm::combineWorldUp(gravity_ups)) {
+        std::cout << std::fixed << std::setprecision(2) << "\nGravity: from " << up->used << " of "
+                  << used_frames << " frames, spread " << up->spread_deg << " deg, "
+                  << std::acos(std::clamp(up->up.dot(up_hint.normalized()), -1.0, 1.0)) * 180.0 /
+                         EIGEN_PI
+                  << " deg from the cameras' average up\n";
+        up_hint = up->up;
+        max_angle_deg = kGravityFloorAngleDeg;
+    }
+    const std::optional<rtvm::Plane> plane = fitAndPrintFloor(positions, up_hint, max_angle_deg);
+    if (!plane) return 1;
+    long below = 0;   // nothing large lies below the floor: a check of the fit
+    for (const Eigen::Vector3d& p : positions) below += plane->height(p) < -0.05;
+    std::cout << "More than 5 cm below the floor: " << below << " points ("
+              << std::setprecision(2) << 100.0 * below / positions.size() << "%)\n";
+
+    Eigen::Isometry3d world_to_floor = rtvm::floorFrame(*plane);
+    std::optional<rtvm::OccupancyGrid> built;
+    if (compare_path.empty()) {
+        // Turned so the walls run along x and y (not when comparing: both maps must share the
+        // reference's floor frame).
+        world_to_floor =
+            straightenFloorFrame(positions, classes, frame_starts, cameras, world_to_floor);
+        built = buildOccupancyGrid(positions, classes, frame_starts, cameras, world_to_floor);
+        if (!saveOccupancyGrid(*built, grid_path, labels)) return 1;
+        saveWalls(*built, grid_path, labels);
+    } else {
+        built = compareMaps(positions, compare_positions, classes, frame_starts, cameras,
+                            compare_cameras, world_to_floor, grid_path, labels);
+        if (!built) return 1;
+    }
+    const rtvm::OccupancyGrid& grid = *built;
+    const Eigen::Vector3d first_camera = world_to_floor * cameras.front();
+    const Eigen::Vector2d start = path_ends
+                                      ? Eigen::Vector2d(path_ends->x(), path_ends->y())
+                                      : Eigen::Vector2d(first_camera.x(), first_camera.y());
+    std::optional<Eigen::Vector2d> goal;
+    if (path_ends) goal = Eigen::Vector2d(path_ends->z(), path_ends->w());
+    const PathResult planned = savePath(grid, grid_path, labels, robot_radius, start, goal);
+#ifdef RTVM_WITH_RERUN
+    if (!rrd_path.empty()) {
+        // Everything in the floor frame: the map lies on z = 0.
+        rtvm::MapRecorder recorder(rrd_path);
+        std::vector<Eigen::Vector3d> floor_points;
+        std::vector<std::array<std::uint8_t, 3>> rgb;
+        floor_points.reserve(points.size());
+        rgb.reserve(points.size());
+        for (const ColoredPoint& p : points) {
+            floor_points.push_back(world_to_floor * p.position);
+            rgb.push_back({p.bgr[2], p.bgr[1], p.bgr[0]});
+        }
+        recorder.logCloud(floor_points, rgb);
+        recorder.logCameraPath(transformAll(cameras, world_to_floor));
+        recorder.logGrid(grid, {}, planned.zone);
+        recorder.logWalls(planned.walls);
+        if (!planned.route.empty()) recorder.logPath(planned.route);
+        if (planned.neck) {
+            recorder.logBottleneck(*planned.neck, planned.neck_radius, planned.neck_label);
+        }
+        recorder.logMapImage(planned.image);
+        std::cout << "Saved " << rrd_path << " (Rerun recording of the map)\n";
+    }
+#else
+    static_cast<void>(planned);
+#endif
     return 0;
 }

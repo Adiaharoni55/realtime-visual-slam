@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <exception>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -225,12 +224,6 @@ public:
         graph_.refreshChainEdges();
         graph_.optimize(params_.ceres_threads);
     }
-
-    // Diagnostics only (oracle test): replaces each loop edge's PnP measurement with
-    // truth(from, to) when it returns a pose; keeps PnP otherwise. Call before optimize().
-    // Returns how many loop edges were replaced.
-    int replaceLoopMeasurements(
-        const std::function<std::optional<Pose>(int from, int to)>& truth);
 
     // Async BA: waits for the job still waiting or being solved, applies its result, and stops
     // the back-end thread. Call after the last track(): until then the newest keyframes may not

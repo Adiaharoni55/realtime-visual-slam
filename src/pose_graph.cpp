@@ -134,13 +134,6 @@ void PoseGraph::optimize(int num_threads) {
     ceres::Solve(options, &problem, &summary);
 }
 
-void PoseGraph::setEdgeMeasurement(int index, const Pose& measured) {
-    if (index < 0 || index >= numEdges()) {
-        throw std::out_of_range("PoseGraph: invalid edge id " + std::to_string(index));
-    }
-    edges_[index].measured = measured;
-}
-
 void PoseGraph::refreshChainEdges() {
     for (Edge& e : edges_) {
         if (!e.loop) {

@@ -48,11 +48,4 @@ std::vector<DensePoint> DepthBackprojector::operator()(const cv::Mat& depth,
     return points;
 }
 
-std::vector<DensePoint> backprojectDepth(const cv::Mat& depth, const cv::Mat& color,
-                                         const PinholeCamera& camera, int step, double max_depth,
-                                         const cv::Mat& mask) {
-    return DepthBackprojector(camera, depth.cols, depth.rows, step)(depth, color, max_depth,
-                                                                    mask);
-}
-
 }  // namespace rtvm

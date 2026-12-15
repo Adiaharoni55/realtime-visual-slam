@@ -64,10 +64,10 @@ for s in $SEQS; do
     cam="$CONFIGS/$CAM.yaml"
     if [ "$s" = fr3_walking ]; then
         names=("odometry" "odometry + mask" "loop closure" "loop closure + mask")
-        flags=("" "--mask $MASK" "--vocab $VOCAB" "--vocab $VOCAB --mask $MASK")
+        flags=("--no-ba --no-loops" "--no-ba --no-loops --mask" "--no-ba" "--no-ba --mask")
     else
         names=("odometry" "+ local BA" "+ loop closure" "+ BA + loop closure")
-        flags=("" "--ba" "--vocab $VOCAB" "--ba --vocab $VOCAB")
+        flags=("--no-ba --no-loops" "--no-loops" "--no-ba" "")
     fi
     read -r -a expected <<< "$EXPECTED"
 
@@ -81,7 +81,7 @@ for s in $SEQS; do
         echo "$s / $name ..." >&2
         start=$SECONDS
         # shellcheck disable=SC2086  # the flags are meant to split into arguments
-        "$BIN/rtvm_run_vo" "$seq_dir" "$cam" ${flags[$i]} > "$file.log" 2>&1 \
+        "$BIN/rtvm_run_vo" "$seq_dir" "$cam" --models "$MODELS" ${flags[$i]} > "$file.log" 2>&1 \
             || { echo "failed, see $file.log" >&2; tail -5 "$file.log" >&2; exit 1; }
         secs=$((SECONDS - start))
         cp output/trajectory.txt "$file.txt"

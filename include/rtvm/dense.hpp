@@ -43,9 +43,4 @@ private:
     std::vector<Sample> samples_;
 };
 
-// One image, without keeping the backprojector (undistorts the sample grid each call).
-std::vector<DensePoint> backprojectDepth(const cv::Mat& depth, const cv::Mat& color,
-                                         const PinholeCamera& camera, int step, double max_depth,
-                                         const cv::Mat& mask = cv::Mat());
-
 }  // namespace rtvm

@@ -1,6 +1,6 @@
 # Map-point reuse (tracking against the local map)
 
-Flag: `VoParams::reuse_map_points`; `rtvm_run_vo --map-reuse` / `--no-map-reuse` (stage A).
+Flag: `VoParams::reuse_map_points` (stage A, on by default; the `--no-map-reuse` option used for these measurements is in tag `pre-cleanup`).
 Stages B and C were measured worse and removed; their code (with `--map-reuse-stage A|B|C`) is
 in the tag `exp/map-reuse-bc`.
 
@@ -13,7 +13,7 @@ Map reuse is kept only if all of these hold:
 
 1. ATE (BA + loops) improves on at least 3 of the 4 sequences.
 2. No sequence gets worse by more than its spread (std over the 5 runs).
-3. fr2/desk with `--pipeline --backend async` still has no frame over 33 ms.
+3. fr2/desk with the pipeline and async BA (now `--realtime`) still has no frame over 33 ms.
 
 If they hold: merge with the flag off, then a one-line commit that turns it on, a README
 section, a dense-cloud re-check against GT, and tag v1.1. Otherwise the flag stays off and
@@ -30,7 +30,7 @@ the result goes into `docs/failure-analysis.md`.
 
 ## Results
 
-5 runs each (`--start 0..4`, `--ceres-threads 1` so repeated runs are reproducible); ms per
+5 runs each (`--start 0..4`); ms per
 frame from one run alone with the default 4 Ceres threads. Mean ± std; "3+" is the share of
 points seen by 3 or more keyframes.
 
