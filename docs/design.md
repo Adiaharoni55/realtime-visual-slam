@@ -24,7 +24,7 @@ flowchart LR
 
 With the viewer on, a copy of the pose graph is also optimized at each loop, for display only; tracking doesn't use it.
 
-Without `--pipeline` and `--backend async`, the same stages run one after another on the main thread. The pipeline gives byte-identical results; async BA stays within 0.1 mm ATE.
+Without `--realtime`, the same stages run one after another on the main thread. The pipeline gives byte-identical results; async BA stays within 0.1 mm ATE.
 
 ## Modules
 

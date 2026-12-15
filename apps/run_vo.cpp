@@ -28,17 +28,19 @@
 namespace {
 
 void printUsage(const char* program) {
-    std::cerr << "Usage: " << program
-              << " <TUM folder> <camera yaml>"
-              << " [max_translation_m] [max_rotation_deg] [min_inliers]"
-              << " [--vocab <file>] [--ba] [--backend sync|async]"
-              << " [--mask <model.onnx>] [--start <frame>] [--viz] [--rrd <file>] [--viz-light]"
-              << " [--ceres-threads <n>] [--ort-threads <n>] [--cv-threads <n>]"
-              << " [--pipeline] [--queue-size <n>] [--max-frames <n>] [--realtime]"
-              << " [--map-reuse | --no-map-reuse]"
-              << " [--out <dir>]\n"
-              << "  --oracle-loops  diagnostic: uses ground truth (loop edges replaced by the true\n"
-              << "                  relative pose before the pose graph). Not a SLAM result.\n";
+    std::cerr << "Usage: " << program << " <TUM folder> <camera yaml> [options]\n"
+              << "By default: local bundle adjustment, and loop closure if <models>/orb_vocab.bin\n"
+              << "exists. Options:\n"
+              << "  --realtime        a simulated 30 FPS camera: frames at their timestamps, the\n"
+              << "                    oldest dropped when behind; threaded, BA in the background\n"
+              << "  --mask            ignore keypoints on people (<models>/deeplabv3_mobilenet.onnx)\n"
+              << "  --no-ba           no local bundle adjustment\n"
+              << "  --no-loops        no loop closure\n"
+              << "  --viz             show the run live in Rerun\n"
+              << "  --rrd <file>      save a Rerun recording instead\n"
+              << "  --start <n>       skip the first n frames (for repeated runs)\n"
+              << "  --out <dir>       output folder (default: output)\n"
+              << "  --models <dir>    vocabulary and segmentation model (default: models)\n";
 }
 
 // One frame on its way through the stages: load -> segment -> track. In --pipeline mode the
@@ -59,180 +61,83 @@ struct FramePacket {
 }  // namespace
 
 int main(int argc, char** argv) {
-    // Split the arguments: "--vocab <file>", "--mask <file>", "--start <frame>", "--rrd <file>",
-    // "--ba", "--viz" and "--viz-light" are named (anywhere), all others are positional, in order.
-    std::vector<std::string> positional;
-    std::string vocab_path;   // empty = no loop detection
-    std::string mask_path;    // empty = no masking
-    bool local_ba = false;    // --ba: local bundle adjustment after each keyframe
-    int start_frame = 0;      // --start: skip the frames before this one (for repeated runs)
-    bool viz = false;         // --viz: show the run live in the Rerun viewer
-    // --oracle-loops (diagnostics only): before the pose graph is optimized, every loop edge's
-    // PnP measurement is replaced by the true relative pose from groundtruth.txt. Shows how much
-    // loop-edge error limits the result. Not a SLAM result: it uses the ground truth.
-    bool oracle_loops = false;
-    bool viz_light = false;   // --viz-light: log less (smaller images, fewer map updates), for
-                              // recordings to publish
-    std::string rrd_path;     // --rrd: save the run as a Rerun recording instead
-    // Threads inside the libraries (each task gets faster, but they still run one after another):
-    int ceres_threads = 4;    // --ceres-threads: local BA and the pose graph (4: BA p95 111 -> 63 ms)
-    int ort_threads = 0;      // --ort-threads: segmentation, 0 = ONNX Runtime's default
-    int cv_threads = -1;      // --cv-threads: OpenCV's parallel loops, -1 = OpenCV's default
-    bool pipeline = false;    // --pipeline: loading and segmentation on their own threads,
-                              // overlapping with tracking. Without it: one frame after another
-                              // (the reference: both must give identical results).
-    int queue_size = 1;       // --queue-size: capacity of each pipeline queue. 1: same
-                              // throughput as 4 on fr2 and fr3, half the latency.
-    int max_frames = 0;       // --max-frames: only the first n frames (after --start), 0 = all
-    bool realtime = false;    // --realtime: a simulated camera. Frames arrive at their dataset
-                              // timestamps (30 FPS), and a frame that finds the next queue full
-                              // replaces the one waiting there (drop oldest). Implies --pipeline.
-    bool async_ba = false;    // --backend async: local BA on a back-end thread (with --ba);
-                              // sync (default): inside track(), which waits for it
-    // --map-reuse: new keyframes re-find the local map's points (more observations per point,
-    // see docs/map-reuse.md); --no-map-reuse: off.
-    bool map_reuse = rtvm::VoParams{}.reuse_map_points;   // the library default
-    std::string out_dir = "output";   // --out: where the trajectories and CSVs go
+    std::vector<std::string> positional;   // <TUM folder> <camera yaml>
+    bool local_ba = true;      // --no-ba: off
+    bool loops = true;         // --no-loops: off (also off without a vocabulary)
+    bool mask = false;         // --mask: ignore keypoints on people
+    bool realtime = false;     // --realtime: the simulated camera (see printUsage)
+    bool viz = false;          // --viz: show the run live in the Rerun viewer
+    std::string rrd_path;      // --rrd: save the run as a Rerun recording instead
+    int start_frame = 0;       // --start: skip the frames before this one (for repeated runs)
+    std::filesystem::path output_dir = "output";
+    std::filesystem::path models_dir = "models";
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--vocab") {
-            if (i + 1 >= argc) {   // no file after --vocab
-                printUsage(argv[0]);
-                return 1;
-            }
-            vocab_path = argv[++i];   // ++i: the path is consumed here, not as a positional
-        } else if (arg == "--mask") {
-            if (i + 1 >= argc) {   // no file after --mask
-                printUsage(argv[0]);
-                return 1;
-            }
-            mask_path = argv[++i];
-        } else if (arg == "--start") {
-            if (i + 1 >= argc) {   // no frame after --start
-                printUsage(argv[0]);
-                return 1;
-            }
-            start_frame = std::stoi(argv[++i]);
-        } else if (arg == "--rrd") {
-            if (i + 1 >= argc) {   // no file after --rrd
-                printUsage(argv[0]);
-                return 1;
-            }
-            rrd_path = argv[++i];
-        } else if (arg == "--ceres-threads" || arg == "--ort-threads" || arg == "--cv-threads") {
-            if (i + 1 >= argc) {   // no number after the flag
-                printUsage(argv[0]);
-                return 1;
-            }
-            const int n = std::stoi(argv[++i]);
-            if (arg == "--ceres-threads") ceres_threads = n;
-            else if (arg == "--ort-threads") ort_threads = n;
-            else cv_threads = n;
-        } else if (arg == "--max-frames" || arg == "--queue-size") {
-            if (i + 1 >= argc) {   // no number after the flag
-                printUsage(argv[0]);
-                return 1;
-            }
-            (arg == "--max-frames" ? max_frames : queue_size) = std::stoi(argv[++i]);
-        } else if (arg == "--backend") {
-            if (i + 1 >= argc) {   // no mode after --backend
-                printUsage(argv[0]);
-                return 1;
-            }
-            const std::string mode = argv[++i];
-            if (mode != "sync" && mode != "async") {
-                std::cerr << "--backend must be sync or async, got " << mode << '\n';
-                return 1;
-            }
-            async_ba = mode == "async";
-        } else if (arg == "--map-reuse") {
-            map_reuse = true;
-        } else if (arg == "--no-map-reuse") {
-            map_reuse = false;
-        } else if (arg == "--out") {
-            if (i + 1 >= argc) {   // no value after the flag
-                printUsage(argv[0]);
-                return 1;
-            }
-            out_dir = argv[++i];
-        } else if (arg == "--pipeline") {
-            pipeline = true;
-        } else if (arg == "--realtime") {
-            realtime = true;
-            pipeline = true;
-        } else if (arg == "--ba") {
-            local_ba = true;          // a flag: no value follows
-        } else if (arg == "--oracle-loops") {
-            oracle_loops = true;
-        } else if (arg == "--viz") {
-            viz = true;
-        } else if (arg == "--viz-light") {
-            viz_light = true;
-        } else {
-            positional.push_back(arg);
+        const std::string arg = argv[i];
+        const bool takes_value =
+            arg == "--rrd" || arg == "--start" || arg == "--out" || arg == "--models";
+        if (takes_value && i + 1 >= argc) {   // no value after the flag
+            printUsage(argv[0]);
+            return 1;
         }
+        if (arg == "--no-ba") local_ba = false;
+        else if (arg == "--no-loops") loops = false;
+        else if (arg == "--mask") mask = true;
+        else if (arg == "--realtime") realtime = true;
+        else if (arg == "--viz") viz = true;
+        else if (arg == "--rrd") rrd_path = argv[++i];
+        else if (arg == "--start") start_frame = std::stoi(argv[++i]);
+        else if (arg == "--out") output_dir = argv[++i];
+        else if (arg == "--models") models_dir = argv[++i];
+        else if (arg.rfind("--", 0) == 0) {
+            std::cerr << "Unknown option " << arg << '\n';
+            printUsage(argv[0]);
+            return 1;
+        } else positional.push_back(arg);
     }
-
-    // 2 required arguments + up to 3 optional ones.
-    if (positional.size() < 2 || positional.size() > 5) {
+    if (positional.size() != 2) {
         printUsage(argv[0]);
         return 1;
     }
-    if (!vocab_path.empty() && !std::filesystem::exists(vocab_path)) {
-        std::cerr << "Vocabulary not found: " << vocab_path << '\n';
-        return 1;
-    }
-
-    if (!mask_path.empty() && !std::filesystem::exists(mask_path)) {
-        std::cerr << "Mask not found: " << mask_path << '\n';
+    // Loop closure needs the vocabulary: without one, it's off (said so below).
+    const std::filesystem::path vocab_path = models_dir / "orb_vocab.bin";
+    const bool have_vocab = std::filesystem::exists(vocab_path);
+    loops = loops && have_vocab;
+    const std::filesystem::path mask_path = models_dir / "deeplabv3_mobilenet.onnx";
+    if (mask && !std::filesystem::exists(mask_path)) {
+        std::cerr << "--mask: " << mask_path.string()
+                  << " not found (python scripts/export_segmentation.py makes it)\n";
         return 1;
     }
 #ifndef RTVM_WITH_RERUN
-    if (viz || viz_light || !rrd_path.empty()) {
-        std::cerr << "--viz / --rrd / --viz-light: built without Rerun "
-                     "(configure with -DRTVM_WITH_RERUN=ON)\n";
+    if (viz || !rrd_path.empty()) {
+        std::cerr << "--viz / --rrd: built without Rerun (configure with -DRTVM_WITH_RERUN=ON)\n";
         return 1;
     }
 #endif
-
-    const std::filesystem::path output_dir = out_dir;
     std::filesystem::create_directories(output_dir);
 
-    std::string dir = positional[0];
-    rtvm::PinholeCamera camera = rtvm::loadCameraFromYaml(positional[1]);
+    const std::string dir = positional[0];
+    const rtvm::PinholeCamera camera = rtvm::loadCameraFromYaml(positional[1]);
 
-    // Optional thresholds: use the given value if it's there, otherwise the default.
-    rtvm::VoParams params;   // starts with the defaults from the struct
-    if (positional.size() > 2) params.max_translation  = std::stod(positional[2]);
-    if (positional.size() > 3) params.max_rotation_deg = std::stod(positional[3]);
-    if (positional.size() > 4) params.min_inliers      = std::stoi(positional[4]);
+    rtvm::VoParams params;
     params.local_ba = local_ba;
-    params.ceres_threads = ceres_threads;
-    params.async_ba = async_ba;
-    params.reuse_map_points = map_reuse;
-    if (cv_threads >= 0) cv::setNumThreads(cv_threads);   // 0 or 1: OpenCV runs single-threaded
+    params.ceres_threads = 4;   // BA p95 111 -> 63 ms; the results don't depend on it
+    // Real time: BA on a background thread, so tracking never waits for it.
+    params.async_ba = realtime;
+    // Real time: the loader, the segmenter and tracking on their own threads.
+    const bool pipeline = realtime;
+    // Queue capacity 1: the same throughput as 4 on fr2 and fr3, half the latency.
+    constexpr std::size_t kQueueSize = 1;
 
-    std::cout << "Threads: Ceres " << ceres_threads << ", ONNX Runtime "
-              << (ort_threads > 0 ? std::to_string(ort_threads) : "default") << ", OpenCV "
-              << cv::getNumThreads() << '\n';
     std::cout << "Mode: "
-              << (pipeline ? "pipeline (load | segment | track), queues of " +
-                                 std::to_string(queue_size) +
-                                 (realtime ? ", realtime: frames at their timestamps, drop oldest"
-                                           : "")
-                           : std::string("sequential"))
-              << '\n';
-
-    std::cout << "Keyframe thresholds: " << params.max_translation << " m, "
-              << params.max_rotation_deg << " deg, " << params.min_inliers << " inliers\n";
-    std::cout << "Local BA: "
-              << (params.local_ba ? "on (window " + std::to_string(params.ba_window) + ", " +
-                                        (async_ba ? "async" : "sync") + ")"
-                                  : std::string("off"))
-              << '\n';
-    std::cout << "Map reuse: "
-              << (map_reuse ? "on" : "off")
-              << '\n';
+              << (realtime ? "real time (simulated 30 FPS camera, pipeline, async BA)"
+                           : "sequential")
+              << "\nLocal BA: " << (local_ba ? "on" : "off")
+              << "\nLoop closure: "
+              << (loops ? "on (" + vocab_path.string() + ")"
+                        : have_vocab ? std::string("off")
+                                     : "off (" + vocab_path.string() + " not found)")
+              << "\nMasking people: " << (mask ? "on" : "off") << '\n';
 
     auto frames = rtvm::associateTum(rtvm::readTumFileList(dir + "/rgb.txt"),
                                      rtvm::readTumFileList(dir + "/depth.txt"),
@@ -245,28 +150,16 @@ int main(int argc, char** argv) {
         return 1;
     }
     frames.erase(frames.begin(), frames.begin() + start_frame);
-    if (max_frames < 0) {
-        std::cerr << "--max-frames must be >= 0\n";
-        return 1;
-    }
-    if (queue_size < 1) {
-        std::cerr << "--queue-size must be >= 1\n";
-        return 1;
-    }
-    if (max_frames > 0 && frames.size() > static_cast<std::size_t>(max_frames)) {
-        frames.resize(static_cast<std::size_t>(max_frames));
-    }
     std::cout << "Start frame: " << start_frame << '\n';
     std::cout << "Frames: " << frames.size() << '\n';
 
     rtvm::VisualOdometry vo(camera, params);
-    if (!vocab_path.empty()) {
-        std::cout << "Loading vocabulary " << vocab_path << "...\n";
-        vo.enableLoopDetection(vocab_path);
+    if (loops) {
+        std::cout << "Loading vocabulary " << vocab_path.string() << "...\n";
+        vo.enableLoopDetection(vocab_path.string());
     }
 
     std::vector<rtvm::TimedPose> trajectory;
-    std::vector<std::size_t> keyframe_frame;   // keyframe id -> index into frames
     std::ofstream csv(output_dir / "stats.csv");
     if (!csv) {
         std::cerr << "Could not open " << (output_dir / "stats.csv") << '\n';
@@ -275,11 +168,7 @@ int main(int argc, char** argv) {
     // The person segmenter (optional) and the kernel that enlarges its mask: the model's edges
     // are imprecise, and keypoints right at a person's border are the most likely to be wrong.
     std::unique_ptr<rtvm::PersonSegmenter> segmenter;
-    if (!mask_path.empty()) {
-        std::cout << "Masking people with " << mask_path << '\n';
-        segmenter = std::make_unique<rtvm::PersonSegmenter>(mask_path, /*use_coreml=*/false,
-                                                            ort_threads);
-    }
+    if (mask) segmenter = std::make_unique<rtvm::PersonSegmenter>(mask_path.string());
     const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15));
 
 #ifdef RTVM_WITH_RERUN
@@ -291,7 +180,8 @@ int main(int argc, char** argv) {
         }
         live_view = std::make_unique<rtvm::LiveView>(
             camera, rrd_path, frames,
-            viz_light ? rtvm::VizSettings::light() : rtvm::VizSettings::full());
+            // A recording logs less (smaller images, fewer map updates), to be shared.
+            rrd_path.empty() ? rtvm::VizSettings::full() : rtvm::VizSettings::light());
     }
 #endif
 
@@ -360,7 +250,6 @@ int main(int argc, char** argv) {
 
         const auto& s = vo.lastStats();
         trajectory.push_back({frames[i].timestamp, pose});
-        if (s.new_keyframe) keyframe_frame.push_back(i);
 
 #ifdef RTVM_WITH_RERUN
         if (live_view) {
@@ -413,13 +302,12 @@ int main(int argc, char** argv) {
 
     auto start = run_start;
     if (pipeline) {
-        // Queue capacity: reading files, the loader is never slowed down by a camera, so the
-        // queue before the slowest stage is always full, and every frame waits behind
-        // queue_size others: latency ~ (frames in flight) / throughput. Smaller queues give
-        // lower latency at the same throughput, as long as no stage varies much in speed.
+        // Queue capacity: every frame waits behind the frames in the queues, so latency ~
+        // (frames in flight) / throughput: small queues give lower latency at the same
+        // throughput, as long as no stage varies much in speed.
         std::size_t next = 0;
         rtvm::runPipeline<FramePacket>(
-            static_cast<std::size_t>(queue_size),
+            kQueueSize,
             [&]() -> std::optional<FramePacket> {   // loader thread
                 if (next == frames.size()) return std::nullopt;
                 if (realtime) {
@@ -467,30 +355,6 @@ int main(int argc, char** argv) {
 
     // Optimize the pose graph: the loop edges pull the drifted poses back.
     const rtvm::PoseGraph before = vo.graph();   // for the viewer's before/after
-    if (oracle_loops) {
-        // Each loop edge's error against the truth, then the edge is replaced by the truth.
-        std::ofstream oracle_csv(output_dir / "loop_errors.csv");
-        oracle_csv << "from,to,inliers,trans_err_cm,rot_err_deg\n";
-        auto truth = [&](int from, int to) -> std::optional<rtvm::Pose> {
-            if (from >= static_cast<int>(keyframe_frame.size()) ||
-                to >= static_cast<int>(keyframe_frame.size())) return std::nullopt;
-            const auto& a = frames[keyframe_frame[from]].ground_truth;
-            const auto& b = frames[keyframe_frame[to]].ground_truth;
-            if (!a || !b) return std::nullopt;
-            return rtvm::relativePose(*a, *b);
-        };
-        for (const rtvm::LoopRecord& loop : vo.loops()) {
-            const std::optional<rtvm::Pose> t = truth(loop.from, loop.to);
-            if (!t) continue;
-            const rtvm::Pose err = t->inverse() * loop.measured;
-            oracle_csv << loop.from << ',' << loop.to << ',' << loop.inliers << ','
-                       << 100.0 * err.translation().norm() << ','
-                       << Eigen::AngleAxisd(err.rotation()).angle() * 180.0 / CV_PI << '\n';
-        }
-        const int replaced = vo.replaceLoopMeasurements(truth);
-        std::cout << "Oracle: " << replaced << " of " << vo.loopEdges()
-                  << " loop edges replaced by the ground truth\n";
-    }
     if (vo.loopEdges() > 0) {
         std::cout << "Optimizing pose graph...\n";
         double ms_optimize = 0.0;
@@ -567,7 +431,7 @@ int main(int argc, char** argv) {
                   << (vo.baRuns() > 0 ? 1000.0 * vo.baSeconds() / vo.baRuns() : 0.0)
                   << " ms per run, " << 1000.0 * vo.baSeconds() / processed
                   << " ms per frame on average)\n";
-        if (async_ba) {
+        if (params.async_ba) {
             std::cout << "  async: " << vo.baJobsDropped() << " jobs dropped (replaced by a newer one), "
                       << "results applied on average "
                       << (vo.baRuns() > 0 ? static_cast<double>(vo.baDelayFrames()) / vo.baRuns() : 0.0)

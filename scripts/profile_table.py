@@ -1,7 +1,7 @@
 """Where does a frame's time go? Per-stage timing table from rtvm_run_vo's output/stats.csv.
 
 Also throughput (frames per second of wall-clock time), latency (one frame, from loading to
-pose) and, for --pipeline runs, how full the queues were. Sequentially, throughput is
+pose) and, for --realtime runs, how full the queues were. Sequentially, throughput is
 1 / latency; in the pipeline, the stages overlap, so throughput rises while latency doesn't.
 
 Usage: python scripts/profile_table.py [stats.csv] [--markdown]
@@ -110,7 +110,7 @@ if pipelined:
 print(f"track(): {d['ms_track'].mean():.2f} ms mean, its stages add up to "
       f"{track_parts.mean():.2f} ms")
 if "ba_delay" in names and (d["ba_delay"] >= 0).any():
-    # Async BA (--backend async): "local BA" above is then only the snapshot and applying a
+    # Async BA (--realtime): "local BA" above is then only the snapshot and applying a
     # result on the tracking thread; the solve runs on the back end.
     delay = d["ba_delay"][d["ba_delay"] >= 0]
     print(f"Async BA: {len(delay)} results applied, {int(d['ba_dropped'].sum())} jobs dropped "

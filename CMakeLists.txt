@@ -105,11 +105,9 @@ endif()
 
 # ---- Library: the reusable SLAM code ----
 add_library(rtvm_core
-    src/version.cpp
     src/camera.cpp
     src/pose.cpp
     src/tum_dataset.cpp
-    src/depth_source.cpp
     src/features.cpp
     src/motion.cpp
     src/visual_odometry.cpp
@@ -126,9 +124,6 @@ add_library(rtvm_core
     src/walls.cpp
     src/planning.cpp
 )
-
-# find the version
-target_compile_definitions(rtvm_core PRIVATE RTVM_VERSION="${PROJECT_VERSION}")
 
 # Anyone using rtvm_core can #include "rtvm/..." from the include/ folder
 target_include_directories(rtvm_core PUBLIC
@@ -147,19 +142,11 @@ target_link_libraries(rtvm_core
 add_executable(rtvm_run_vo apps/run_vo.cpp)
 target_link_libraries(rtvm_run_vo PRIVATE rtvm_core rtvm_warnings rtvm_sanitizers)
 
-# ---- Tool: train an ORB vocabulary from TUM sequences (writes e.g. models/orb_vocab.yml.gz) ----
+# ---- Tool: train an ORB vocabulary from TUM sequences (writes e.g. models/orb_vocab.bin) ----
 add_executable(rtvm_train_vocab apps/train_vocab.cpp)
 target_link_libraries(rtvm_train_vocab PRIVATE rtvm_core rtvm_warnings rtvm_sanitizers)
 
-# ---- Tool: convert a vocabulary between formats (e.g. YAML -> fast-loading .bin) ----
-add_executable(rtvm_convert_vocab apps/convert_vocab.cpp)
-target_link_libraries(rtvm_convert_vocab PRIVATE rtvm_core rtvm_warnings rtvm_sanitizers)
-
-# ---- Tool: measure the segmentation model's speed (writes output/person_mask_cpp.png) ----
-add_executable(rtvm_segment_demo apps/segment_demo.cpp)
-target_link_libraries(rtvm_segment_demo PRIVATE rtvm_core rtvm_warnings rtvm_sanitizers)
-
-# ---- Tool: export a TUM sequence as a colored point cloud (writes output/room_cloud.ply) ----
+# ---- App: the room map from a TUM sequence (writes output/map/) ----
 add_executable(rtvm_export_cloud apps/export_cloud.cpp)
 target_link_libraries(rtvm_export_cloud PRIVATE rtvm_core rtvm_warnings rtvm_sanitizers)
 
@@ -206,7 +193,7 @@ endif()
 # of size 1 links them one at a time. Compiling stays parallel.
 if(WIN32)
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS rtvm_link_dlls=1)
-    foreach(app rtvm_run_vo rtvm_train_vocab rtvm_convert_vocab rtvm_segment_demo rtvm_export_cloud)
+    foreach(app rtvm_run_vo rtvm_train_vocab rtvm_export_cloud)
         set_property(TARGET ${app} PROPERTY JOB_POOL_LINK rtvm_link_dlls)
         add_custom_command(TARGET ${app} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different

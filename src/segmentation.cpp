@@ -69,23 +69,19 @@ struct PersonSegmenter::Impl {
     Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "rtvm"};   // ONNX Runtime's global state; first, the session needs it
     Ort::Session session{nullptr};                     // empty until the constructor loads the model
 
-    Impl(const std::string& model_path, bool use_coreml, int num_threads) {
+    explicit Impl(const std::string& model_path) {
         if (!std::filesystem::exists(model_path)) {
             throw std::runtime_error("PersonSegmenter: model not found: " + model_path);
         }
         Ort::SessionOptions options;
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
-        options.SetIntraOpNumThreads(num_threads);   // 0 = ONNX Runtime's default
-        if (use_coreml) {
-            options.AppendExecutionProvider("CoreML", {});   // Core ML where it can, CPU for the rest
-        }
         // filesystem::path: Windows wants a wide-character path here.
         session = Ort::Session(env, std::filesystem::path(model_path).c_str(), options);
     }
 };
 
-PersonSegmenter::PersonSegmenter(const std::string& model_path, bool use_coreml, int num_threads)
-    : impl_(std::make_unique<Impl>(model_path, use_coreml, num_threads)) {}
+PersonSegmenter::PersonSegmenter(const std::string& model_path)
+    : impl_(std::make_unique<Impl>(model_path)) {}
 
 PersonSegmenter::~PersonSegmenter() = default;
 

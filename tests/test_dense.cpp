@@ -15,7 +15,8 @@ cv::Mat grayColor() { return cv::Mat(480, 640, CV_8UC3, cv::Scalar(100, 150, 200
 }  // namespace
 
 TEST(DenseTest, FlatDepthGivesAFlatPatchAtThatDistance) {
-    const auto points = rtvm::backprojectDepth(flatDepth(2.0), grayColor(), kCamera, 8, 4.0);
+    const rtvm::DepthBackprojector backproject(kCamera, 640, 480, 8);
+    const auto points = backproject(flatDepth(2.0), grayColor(), 4.0);
     ASSERT_EQ(points.size(), static_cast<std::size_t>((640 / 8) * (480 / 8)));
     for (const rtvm::DensePoint& p : points) {
         EXPECT_DOUBLE_EQ(p.position.z(), 2.0);
@@ -31,7 +32,8 @@ TEST(DenseTest, SkipsMissingTooFarAndMaskedPixels) {
     depth(cv::Rect(320, 0, 320, 240)).setTo(5.0 * 5000.0);         // top right: beyond 4 m
     cv::Mat mask(480, 640, CV_8U, cv::Scalar(0));
     mask(cv::Rect(320, 240, 160, 240)).setTo(255);                 // bottom right, left part
-    const auto points = rtvm::backprojectDepth(depth, grayColor(), kCamera, 8, 4.0, mask);
+    const rtvm::DepthBackprojector backproject(kCamera, 640, 480, 8);
+    const auto points = backproject(depth, grayColor(), 4.0, mask);
     ASSERT_EQ(points.size(), static_cast<std::size_t>((160 / 8) * (240 / 8)));
     for (const rtvm::DensePoint& p : points) {
         EXPECT_GE(p.u, 480);   // only the unmasked bottom-right quarter is left

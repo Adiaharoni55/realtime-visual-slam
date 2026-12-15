@@ -50,8 +50,7 @@ RUN --mount=type=cache,target=/root/.cache/vcpkg \
 # ours to copy (the right architecture, x64 or arm64); the rest come with Ubuntu.
 RUN mkdir -p /opt/rtvm/bin /opt/rtvm/lib \
     && cp build/release/rtvm_run_vo build/release/rtvm_export_cloud \
-          build/release/rtvm_train_vocab build/release/rtvm_convert_vocab \
-          build/release/rtvm_segment_demo /opt/rtvm/bin/ \
+          build/release/rtvm_train_vocab /opt/rtvm/bin/ \
     && ldd /opt/rtvm/bin/* | awk '$3 ~ /^\/src\// {print $3}' | sort -u \
        | xargs -I{} cp -L {} /opt/rtvm/lib/ \
     && strip /opt/rtvm/bin/* /opt/rtvm/lib/* \

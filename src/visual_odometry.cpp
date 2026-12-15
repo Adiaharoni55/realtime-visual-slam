@@ -618,19 +618,4 @@ void VisualOdometry::dropBadObservations(const std::vector<int>& point_ids) {
     }
 }
 
-int VisualOdometry::replaceLoopMeasurements(
-    const std::function<std::optional<Pose>(int from, int to)>& truth) {
-    finish();   // the back-end thread must not touch the graph meanwhile
-    int replaced = 0;
-    for (int i = 0; i < graph_.numEdges(); ++i) {
-        const PoseGraph::Edge& e = graph_.edge(i);
-        if (!e.loop) continue;
-        if (const std::optional<Pose> t = truth(e.from, e.to)) {
-            graph_.setEdgeMeasurement(i, *t);
-            ++replaced;
-        }
-    }
-    return replaced;
-}
-
 } // namespace rtvm

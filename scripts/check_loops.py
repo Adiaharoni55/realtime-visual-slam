@@ -1,6 +1,6 @@
 """Accepted loop edges vs. ground truth: is each measured relative pose the true one?
 
-Usage: python scripts/check_loops.py <TUM folder>   (after rtvm_run_vo --vocab)
+Usage: python scripts/check_loops.py <TUM folder>   (after rtvm_run_vo with loop closure)
 
 For each row of output/loops.csv, compares the PnP-measured motion (keyframe `to` seen from
 keyframe `from`) with the ground truth's relative pose T_from^-1 * T_to. A correct loop agrees

@@ -1,5 +1,7 @@
 # Failure analysis
 
+Options named in the sections below are those of the version that was measured; many were removed later to keep the project small, and are in the git tag `pre-cleanup`.
+
 Sections 1–5 cover the visual odometry, section 6 the backend, sections 7–9 loop closure and dynamic scenes, section 10 the occupancy map, section 11 the difference between Linux and macOS, section 12 the map-reuse stages that didn't help, and section 13 the search for the largest remaining error: a covisibility window for BA (no gain), an oracle test of the loop edges, and the fr2 depth scale; section 14 why async BA was less accurate than sync (the result delay), and section 15 gravity from the accelerometer for the floor and the map.
 
 Frame-to-keyframe RGB-D visual odometry: ORB features, PnP + RANSAC on depth-backprojected points, and a new keyframe after 0.05 m, 5° or fewer than 100 inliers. No backend optimization yet. Evaluated with [evo](https://github.com/MichaelGrupp/evo) (`--align`; RPE over 1-second windows, all pairs).
@@ -281,9 +283,9 @@ After the fr2 depth correction, the real-time configuration (pipeline + async BA
 
 ## 15. Gravity from the accelerometer: a sure floor, but no better room map
 
-The floor fit takes "up" from the cameras' average orientation, allowing the floor normal 20° from it. A handheld camera looks down, so that hint is tilted: 15° on fr1/room. TUM's Kinect also records an accelerometer, which measures gravity directly. `rtvm_export_cloud --gravity` uses it instead, with a 5° limit; it's off by default.
+The floor fit takes "up" from the cameras' average orientation, allowing the floor normal 20° from it. A handheld camera looks down, so that hint is tilted: 15° on fr1/room. TUM's Kinect also records an accelerometer, which measures gravity directly. `rtvm_export_cloud` now uses it, with a 5° limit, whenever the camera config has the calibration and the sequence has the data (fr1); `--no-gravity` gives the old behavior.
 
-**The data** (`scripts/check_gravity.py`): fr1 and fr2 have `accelerometer.txt`, and fr3's files are empty. Units are m/s² (median length 9.8), with about 200 real updates per second (logged ~850 times per second, with repeats) and no gaps. On fr1, 76–92% of the samples are within 1 m/s² of g; the rest is hand motion, which is dropped.
+**The data** (`scripts/check_gravity.py`, in tag `pre-cleanup`): fr1 and fr2 have `accelerometer.txt`, and fr3's files are empty. Units are m/s² (median length 9.8), with about 200 real updates per second (logged ~850 times per second, with repeats) and no gaps. On fr1, 76–92% of the samples are within 1 m/s² of g; the rest is hand motion, which is dropped.
 
 **Calibration** (`scripts/calibrate_gravity.py`): the fixed rotation from accelerometer to camera axes, `R_cam_acc`, was fitted once with Kabsch on 0.5 s windows of fr1/xyz and fr1/desk. "Up" in the motion-capture frame was fitted together with it, and it comes out 0.43° from the mocap z-axis. The ground truth is used only for this lab calibration. Held-out results:
 
@@ -314,7 +316,7 @@ fr1/room, the SLAM map (BA + loops, aligned with evo) against the reference map:
 - (c) fails. With `--gravity` the fit picks the same floor plane, to the last digit, so the map is identical. The baseline had nothing to fix: since map-point reuse, the SLAM map is tilted only 0.42° (the plan's 1.6–2° was measured before it), and the desk gap is 0.5 cm.
 - `--level` also fails. It turns the SLAM map by 0.24° onto the reference's gravity up, but per-map gravity with SLAM poses is only accurate to a few tenths of a degree, the same size as the tilt. The height difference rises (5.7 → 6.1 cm) and free IoU drops. The walls look much better, but they're the unstable measure: fitted on shared 5 cm cells, and one fewer matched. `--level` was removed (kept in tag `exp/gravity-level`).
 
-So the flag stays off by default.
+So, by the rule, gravity would have stayed off.
 
 **What gravity does fix: the floor on desk sequences.** Ground-truth poses, `--floor` only:
 
@@ -325,7 +327,9 @@ So the flag stays off by default.
 | fr1/desk2 | 27.5° | not found | found, 1.1° |
 | fr1/room | 14.9° | found | the same plane |
 
-The camera looks down at the desk, so the cameras' average up is 27–44° from vertical, and the real floor falls outside the 20° limit. With gravity, the floor is found on all four. This wasn't part of the pre-registered rule, which was about the room map.
+The camera looks down at the desk, so the cameras' average up is 27–44° from vertical, and the real floor falls outside the 20° limit. With gravity, the floor is found on all four. This wasn't part of the pre-registered rule, which was about the room map; it was measured afterwards and checked by eye (the floor points colored green in the cloud: on the floor only, almost nothing below it).
+
+**Decision: gravity kept, `--level` dropped.** Gravity is now the default for the floor: it changes nothing where the old hint worked (fr1/room: the same plane, the same map; fr2 and fr3, which have no calibration, aren't touched) and finds the floor where the hint found none. `--level` made the map worse and was removed (tag `exp/gravity-level`).
 
 **Not done:** the plan's optional item 7, gravity as a soft constraint on each keyframe in the pose graph. The tilt it would correct (0.42° after alignment) is smaller than the constraint's σ (1–2°) and about the size of gravity's error with SLAM poses.
 
@@ -344,7 +348,7 @@ The camera looks down at the desk, so the cameras' average up is 27–44° from 
 | Failures while facing the ceiling: too little valid depth (section 9) | keep the motion through failed frames instead of losing it | Planned |
 | fr2 trajectories 3–4% too large (section 13) | TUM's published fr2 depth correction (5000 × 1.031) in the camera config | Done |
 | fr1 scale error, different per sequence (section 13) | TUM's fr1 factor (1.035) tried on held-out fr1/desk2: worse on every fr1 sequence | Open |
-| Floor hint tilted 15–44° on handheld sequences (section 15) | gravity from the accelerometer (`--gravity`, fr1 only) | Done, off by default: same room map; finds the floor on fr1/xyz, desk and desk2, where it wasn't found |
+| Floor hint tilted 15–44° on handheld sequences (section 15) | gravity from the accelerometer (fr1) | Done, the default: same room map; finds the floor on fr1/xyz, desk and desk2, where it wasn't found |
 | A level map from gravity (section 15) | `--level`; a gravity constraint in the pose graph | `--level` tried and removed (tag `exp/gravity-level`): worse height difference; the pose-graph constraint isn't tried |
 | Async BA less accurate than sync (section 14) | move keyframes made after a snapshot with the result (tag `exp/async-follow`): fr1/room worse. At a real 30 FPS the gap is gone on fr2, not on fr1 | Tried, removed; fr1 open |
 | Covisibility window for local BA (section 13) | tried (tag `exp/covis-ba`): no gain, also with true loop edges | Tried, removed |
